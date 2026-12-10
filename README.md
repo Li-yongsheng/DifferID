@@ -10,8 +10,8 @@ DifferID 基于 ConsisID，使用参考图像和文本提示词生成保持主�
 
 | 阶段 | 模型与优化参数 |
 | --- | --- |
-| Diff-3DAttn | 差分系数初值 0.8，模块学习率 3 × 10⁻⁴，门控学习率 1 × 10⁻⁴，L2 正则化权重 1 × 10⁻⁴，训练 30 轮 |
-| CFCA | 4 层、8 头的自回归 Transformer，每个潜变量块 4 帧，残差系数 0.1，学习率 5 × 10⁻⁴，L2 正则化权重 1 × 10⁻⁴，训练 50 轮 |
+| Diff-3DAttn | 差分系数初值 0.8，模块学习率 3 × 10⁻⁴，门控学习率 1 × 10⁻⁴，L2 正则化权重 1 × 10⁻⁴|
+| CFCA | 4 层、8 头的自回归 Transformer，每个潜变量块 4 帧，残差系数 0.1，学习率 5 × 10⁻⁴，L2 正则化权重 1 × 10⁻⁴|
 | 推理 | CogVideoX-DPM 调度器，50 个去噪步，CFG 为 6.0，分辨率 480 × 720（高 × 宽），49 帧，8 FPS |
 
 ### 数据与评估
@@ -19,10 +19,6 @@ DifferID 基于 ConsisID，使用参考图像和文本提示词生成保持主�
 论文从 ConsisID 数据中按视觉质量和身份清晰度筛选约 4,000 段训练视频，并采用 ConsisID 原测试集。测试集包含 30 个与训练集不重叠的身份，每个身份约 5 张参考图像，共 90 条评估提示词。FaceSim-Cur 和 FaceSim-Arc 分别采用 CurricularFace 和 ArcFace 特征，FID 在生成帧的人脸区域计算，CLIPScore 衡量文本与视频的语义对齐。
 
 评估数据请从 [ConsisID 官方数据页](https://huggingface.co/datasets/BestWishYsh/ConsisID-preview-Data) 获取。评估脚本在 `--eval_data_path` 指定的路径下读取 `video_caption_eval_old.csv` 和 `face_images/`。ConsisID 基础权重的来源见 [官方模型页](https://huggingface.co/BestWishYsh/ConsisID-preview)。
-
-## 代码入口
-
-论文实验配置用于记录论文参数。训练脚本通过命令行和内部配置接收参数。设置论文中的 CFCA 学习率时，请使用 `--CFCA_lr 5e-4`。运行完整 DifferID 需要 ConsisID 基础权重及训练后的 Diff-3DAttn 和 CFCA 权重。
 
 ## 上游项目
 

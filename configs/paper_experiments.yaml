@@ -1,0 +1,43 @@
+# Experiment record from manuscript sections 2.5–2.6.
+base_model: ConsisID
+training:
+  hardware: NVIDIA A100
+  gpu_count: 1
+  mixed_precision: bfloat16
+  freeze_pretrained_parameters: true
+  stage_order: [diff_3d_attn, cfca]
+  optimizer: AdamW
+  learning_rate_schedule: cosine_annealing
+  batch_size: 1
+  gradient_accumulation_steps: 4
+  diff_3d_attn:
+    lambda_init: 0.8
+    loss: face_mask_weighted_diffusion_denoising
+    l2_regularization_weight: 0.0001
+    module_learning_rate: 0.0003
+    gate_learning_rate: 0.0001
+    epochs: 30
+  cfca:
+    freeze_diff_3d_attn: true
+    transformer_layers: 4
+    attention_heads: 8
+    latent_frames_per_chunk: 4
+    residual_scale: 0.1
+    loss: diffusion_timestep_weighted_denoising
+    l2_regularization_weight: 0.0001
+    learning_rate: 0.0005
+    epochs: 50
+inference:
+  scheduler: CogVideoX-DPM
+  denoising_steps: 50
+  guidance_scale: 6.0
+  height: 480
+  width: 720
+  frames: 49
+  fps: 8
+evaluation:
+  protocol: ConsisID
+  test_identities: 30
+  reference_images_per_identity_approx: 5
+  evaluation_prompts: 90
+  metrics: [FaceSim-Cur, FaceSim-Arc, FID, CLIPScore]

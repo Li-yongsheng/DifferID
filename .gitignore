@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+
+/ckpts/
+/checkpoints/
+/output/
+/data/
+*.safetensors
+*.ckpt
+*.pth
+*.pt

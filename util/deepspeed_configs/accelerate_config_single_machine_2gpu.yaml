@@ -1,0 +1,11 @@
+compute_environment: LOCAL_MACHINE
+distributed_type: DEEPSPEED
+deepspeed_config:
+  deepspeed_config_file: util/deepspeed_configs/zero_stage2_config.json
+  zero3_init_flag: false
+num_processes: 2
+machine_rank: 0
+main_training_function: main
+main_process_port: 29505
+use_cpu: false
+

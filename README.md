@@ -18,22 +18,9 @@ DifferID 基于 ConsisID，使用参考图像和文本提示词生成保持主�
 
 论文从 ConsisID 数据中按视觉质量和身份清晰度筛选约 4,000 段训练视频，并采用 ConsisID 原测试集。测试集包含 30 个与训练集不重叠的身份，每个身份约 5 张参考图像，共 90 条评估提示词。FaceSim-Cur 和 FaceSim-Arc 分别采用 CurricularFace 和 ArcFace 特征，FID 在生成帧的人脸区域计算，CLIPScore 衡量文本与视频的语义对齐。
 
-| 论文表 1 | FaceSim-Cur ↑ | FaceSim-Arc ↑ | FID ↓ | CLIPScore ↑ |
-| --- | ---: | ---: | ---: | ---: |
-| ConsisID | 0.451 | 0.434 | 186.322 | 27.586 |
-| DifferID | 0.618 | 0.594 | 173.516 | 27.874 |
-
 评估数据请从 [ConsisID 官方数据页](https://huggingface.co/datasets/BestWishYsh/ConsisID-preview-Data) 获取。评估脚本在 `--eval_data_path` 指定的路径下读取 `video_caption_eval_old.csv` 和 `face_images/`。ConsisID 基础权重的来源见 [官方模型页](https://huggingface.co/BestWishYsh/ConsisID-preview)。
 
 ## 代码入口
-
-| 路径 | 用途 |
-| --- | --- |
-| [`models/transformer_consisid.py`](models/transformer_consisid.py) | 主干、差分注意力和跨帧通道对齐 |
-| [`tools/train_diff.py`](tools/train_diff.py) | Diff-3DAttn 训练 |
-| [`tools/train_cfca.py`](tools/train_cfca.py) | CFCA 训练 |
-| [`infer.py`](infer.py) | 视频生成，差分注意力和 CFCA 对应 `--enable_diffattention` 和 `--enable_tam` |
-| [`eval/eval_all_in_once.py`](eval/eval_all_in_once.py) | 批量生成和评估 |
 
 论文实验配置用于记录论文参数。训练脚本通过命令行和内部配置接收参数。设置论文中的 CFCA 学习率时，请使用 `--CFCA_lr 5e-4`。运行完整 DifferID 需要 ConsisID 基础权重及训练后的 Diff-3DAttn 和 CFCA 权重。
 

@@ -2438,7 +2438,7 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
             # 因为输入到 CFCA 的形状是 [B, F, C, H*W]
             # Linear 层作用在最后一个维度（H*W）上
             # 对于 ConsisID: sample_height=60, sample_width=90
-            # hidden_dim = H * W = 60 * 90 = 5400（与 LaVieID 一致）
+            # hidden_dim = H * W = 60 * 90 = 5400
             CFCA_hidden_dim = sample_height * sample_width
             
             # 初始化 CFCA

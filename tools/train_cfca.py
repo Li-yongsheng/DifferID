@@ -25,7 +25,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-class CFCATrainer:
+class cfcaTrainer:
     def __init__(self, config: Dict[str, Any]):
         self.config = config
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -34,8 +34,8 @@ class CFCATrainer:
         self.setup_optimizer()
         
     def setup_model(self):
-        """设置模型，只训练 CFCA 模块"""
-        logger.info("🚀 加载 ConsisID 模型并启用 CFCA...")
+        """设置模型，只训练 cfca 模块"""
+        logger.info("🚀 加载 ConsisID 模型并启用 cfca...")
         
         # 加载预训练模型
         model_path = self.config.get('model_path', 'ckpts')
@@ -45,18 +45,18 @@ class CFCATrainer:
         self.scheduler = CogVideoXDPMScheduler.from_pretrained(model_path, subfolder="scheduler")
         logger.info("✅ Scheduler (扩散调度器) 加载成功")
         
-        # 创建 Transformer，启用 CFCA
+        # 创建 Transformer，启用 cfca
         transformer_kwargs = {
             'torch_dtype': torch.bfloat16,
             'is_train_face': True,          # ✅ 启用 LFE
-            'enable_CFCA': self.config.get('enable_CFCA', False),  # 🔧 从配置读取
-            'CFCA_chunk_size': self.config.get('CFCA_chunk_size', 3),
-            'CFCA_ar_scale': self.config.get('CFCA_ar_scale', 0.2),
-            'CFCA_num_heads': self.config.get('CFCA_num_heads', 8),
-            'CFCA_ff_dim': self.config.get('CFCA_ff_dim', 2048),
-            'CFCA_num_layers': self.config.get('CFCA_num_layers', 6),
-            'CFCA_patch_h': self.config.get('CFCA_patch_h', 4),
-            'CFCA_patch_w': self.config.get('CFCA_patch_w', 6),
+            'enable_cfca': self.config.get('enable_cfca', False),  # 🔧 从配置读取
+            'cfca_chunk_size': self.config.get('cfca_chunk_size', 3),
+            'cfca_ar_scale': self.config.get('cfca_ar_scale', 0.2),
+            'cfca_num_heads': self.config.get('cfca_num_heads', 8),
+            'cfca_ff_dim': self.config.get('cfca_ff_dim', 2048),
+            'cfca_num_layers': self.config.get('cfca_num_layers', 6),
+            'cfca_patch_h': self.config.get('cfca_patch_h', 4),
+            'cfca_patch_w': self.config.get('cfca_patch_w', 6),
             'is_kps': False,
             'LFE_num_querie': 32,
             'LFE_output_dim': 2048,
@@ -69,11 +69,11 @@ class CFCATrainer:
             transformer_additional_kwargs=transformer_kwargs,
         ).to(self.device, dtype=self.dtype)
 
-        # 🔧 输出 CFCA 状态
-        if self.config.get('enable_CFCA', False):
-            logger.info("✅ CFCA 已启用")
+        # 🔧 输出 cfca 状态
+        if self.config.get('enable_cfca', False):
+            logger.info("✅ cfca 已启用")
         else:
-            logger.warning("⚠️ CFCA 未启用（如需启用，请添加 --enable_CFCA 参数）")
+            logger.warning("⚠️ cfca 未启用（如需启用，请添加 --enable_cfca 参数）")
         
         # 🔧 启用梯度检查点以节省显存
         self.transformer.enable_gradient_checkpointing()
@@ -86,21 +86,21 @@ class CFCATrainer:
         has_lfe = hasattr(self.transformer, 'local_facial_extractor')
         has_pca = hasattr(self.transformer, 'perceiver_cross_attention')
         
-        # 🔧 验证：CFCA 模块（关键！）
-        has_CFCA = hasattr(self.transformer, 'CFCA_auto_regressive_transformer') and \
-                  hasattr(self.transformer, 'CFCA_ar_cross_attention') and \
-                  self.transformer.CFCA_auto_regressive_transformer is not None and \
-                  self.transformer.CFCA_ar_cross_attention is not None
+        # 🔧 验证：cfca 模块（关键！）
+        has_cfca = hasattr(self.transformer, 'cfca_auto_regressive_transformer') and \
+                  hasattr(self.transformer, 'cfca_ar_cross_attention') and \
+                  self.transformer.cfca_auto_regressive_transformer is not None and \
+                  self.transformer.cfca_ar_cross_attention is not None
         
-        if has_CFCA:
-            logger.info(f"✅ [结构验证] CFCA 模块初始化成功")
+        if has_cfca:
+            logger.info(f"✅ [结构验证] cfca 模块初始化成功")
             logger.info(f"   - AutoRegressiveTransformer: ✓")
             logger.info(f"   - ARCrossAttention: ✓")
-            logger.info(f"   - enable_CFCA flag: {self.transformer.enable_CFCA}")
+            logger.info(f"   - enable_cfca flag: {self.transformer.enable_cfca}")
         else:
-            logger.error(f"❌ [结构验证] CFCA 模块未启用！")
-            logger.error(f"   请检查 --enable_CFCA 参数是否正确传递")
-            raise RuntimeError("CFCA 模块未正确初始化！训练将无法进行。")
+            logger.error(f"❌ [结构验证] cfca 模块未启用！")
+            logger.error(f"   请检查 --enable_cfca 参数是否正确传递")
+            raise RuntimeError("cfca 模块未正确初始化！训练将无法进行。")
         
         if has_lfe and has_pca:
             logger.info(f"✅ [结构验证] 身份保持模块初始化成功 (LFE + PCA)")
@@ -149,20 +149,20 @@ class CFCATrainer:
         # 设置为训练模式
         self.transformer.train()
         
-        logger.info("✅ 模型加载完成，只有 CFCA 模块可训练")
+        logger.info("✅ 模型加载完成，只有 cfca 模块可训练")
         
     def freeze_original_parameters(self):
-        """冻结原有参数，只训练 CFCA 模块"""
+        """冻结原有参数，只训练 cfca 模块"""
         total_params = 0
         trainable_params = 0
         
         for name, param in self.transformer.named_parameters():
             total_params += param.numel()
             
-            # 只有 CFCA 相关的参数可以训练
+            # 只有 cfca 相关的参数可以训练
             if any(keyword in name for keyword in [
-                'CFCA_auto_regressive_transformer.',
-                'CFCA_ar_cross_attention.',
+                'cfca_auto_regressive_transformer.',
+                'cfca_ar_cross_attention.',
             ]):
                 param.requires_grad = True
                 trainable_params += param.numel()
@@ -176,7 +176,7 @@ class CFCATrainer:
         logger.info(f"   训练比例: {100*trainable_params/total_params:.2f}%")
         
         if trainable_params == 0:
-            raise ValueError("❌ 没有找到可训练的 CFCA 参数！请检查模型配置。")
+            raise ValueError("❌ 没有找到可训练的 cfca 参数！请检查模型配置。")
             
     def setup_optimizer(self):
         """设置优化器，只优化可训练参数"""
@@ -189,13 +189,13 @@ class CFCATrainer:
         if len(trainable_params) == 0:
             raise ValueError("❌ 没有可训练参数！")
         
-        # CFCA 模块使用统一学习率
-        CFCA_lr = self.config.get('CFCA_lr', 2e-4)
+        # cfca 模块使用统一学习率
+        cfca_lr = self.config.get('cfca_lr', 2e-4)
         
         # 创建优化器
         self.optimizer = optim.AdamW(
             trainable_params,
-            lr=CFCA_lr,
+            lr=cfca_lr,
             betas=(0.9, 0.999),
             eps=1e-8,
             weight_decay=self.config.get('weight_decay', 1e-5),
@@ -205,7 +205,7 @@ class CFCATrainer:
         try:
             from transformers import get_cosine_schedule_with_warmup
             num_training_steps = self.config['num_epochs'] * self.config.get('num_batches_per_epoch', 100)
-            # 🔧 增加 warmup 比例到 15%（CFCA 是新模块，需要更长 warmup）
+            # 🔧 增加 warmup 比例到 15%（cfca 是新模块，需要更长 warmup）
             num_warmup_steps = int(num_training_steps * 0.15)
             
             self.lr_scheduler = get_cosine_schedule_with_warmup(
@@ -222,12 +222,12 @@ class CFCATrainer:
                 eta_min=1e-6
             )
         
-        logger.info(f"✅ 优化器设置完成，学习率={CFCA_lr}")
+        logger.info(f"✅ 优化器设置完成，学习率={cfca_lr}")
         
     def train_step(self, batch: dict, batch_idx: int) -> float:
         """
         执行单个训练步骤 - 端到端扩散训练版本
-        使用全局扩散损失优化 CFCA
+        使用全局扩散损失优化 cfca
         """
         # ==================== 1. 获取数据 ====================
         logger.info(f"🔧 [1] 获取数据")
@@ -304,7 +304,7 @@ class CFCATrainer:
             latent_padding = image_latents.new_zeros(padding_shape)
             image_latents = torch.cat([image_latents, latent_padding], dim=1)  # [B, T, 16, H, W]
             
-            # ✅ 强制转换为 bfloat16（与原作者一致：先 float32 再 bfloat16）
+            # ✅ 强制转换为 bfloat16
             video_latents = video_latents.to(memory_format=torch.contiguous_format).float()
             video_latents = video_latents.to(dtype=self.dtype)  # [B, T, C, H, W]
             
@@ -377,11 +377,11 @@ class CFCATrainer:
         logger.info(f"✅ [3] T5 编码完成")
         
         # ==================== 3.5 提取原始维度（用于 RoPE）====================
-        # 🔧 在 padding 之前提取维度（与作者一致）
+        # 🔧 在 padding 之前提取维度
         batch_size, num_frames, num_channels, height, width = video_latents.shape
         logger.info(f"🔧 [3.5] 提取原始维度: batch_size={batch_size}, num_frames={num_frames}, height={height}, width={width}")
         
-        # ==================== 3.6 Patch Size Padding（与原作者一致）====================
+        # ==================== 3.6 Patch Size Padding====================
         # 🔧 添加 patch_size_t padding 逻辑
         patch_size_t = self.model_config.patch_size_t if hasattr(self.model_config, "patch_size_t") else None
         ncopy = 0  # 初始化 ncopy
@@ -419,7 +419,7 @@ class CFCATrainer:
         # ==================== 4. 添加噪声 ====================
         logger.info(f"🔧 [4] 开始添加噪声")
         
-        # 🔧 采样时间步（与作者一致：纯均匀分布）
+        # 🔧 采样时间步
         timesteps = torch.randint(
             0, self.scheduler.config.num_train_timesteps, (batch_size,), device=video_latents.device
         )
@@ -430,12 +430,12 @@ class CFCATrainer:
         # Sample noise that will be added to the latents
         noise = torch.randn_like(video_latents)
         
-        # 🔧 使用 scheduler.add_noise 添加噪声（与作者一致）
+        # 🔧 使用 scheduler.add_noise 添加噪声
         noisy_video_latents = self.scheduler.add_noise(video_latents, noise, timesteps)
         
         logger.info(f"  4.2 noisy_video_latents: {noisy_video_latents.shape}")
             
-        # 构造 I2V 输入（与作者一致）
+        # 构造 I2V 输入
         noisy_model_input = torch.cat([noisy_video_latents, image_latents], dim=2)
         noisy_model_input = noisy_model_input.to(dtype=self.dtype)
         
@@ -444,7 +444,7 @@ class CFCATrainer:
         logger.info(f"✅ [4] 噪声添加完成")
         
         # ==================== 4.5 准备 RoPE ====================
-        # 🔧 使用原始的 num_frames（padding 之前提取的）来准备 RoPE（与作者一致）
+        # 🔧 使用原始的 num_frames（padding 之前提取的）来准备 RoPE
         logger.info(f"🔧 [4.5] 使用latent帧数 num_frames={num_frames} 准备 RoPE")
         
         rope_base_height = self.model_config.sample_height * self.vae_scale_factor_spatial
@@ -479,7 +479,7 @@ class CFCATrainer:
         ofs_emb = None if ofs_embed_dim is None else noisy_model_input.new_full((1,), fill_value=2.0)
         
         # ==================== 5. DiT 前向传播 ====================
-        logger.info(f"🔧 [5] DiT 前向传播 (包含 LFE + CFCA)")
+        logger.info(f"🔧 [5] DiT 前向传播 (包含 LFE + cfca)")
         
         # Predict the noise residual (与作者注释一致)
         model_output = self.transformer(
@@ -495,7 +495,7 @@ class CFCATrainer:
         
         logger.info(f"  5.1 model_output: {model_output.shape}, dtype: {model_output.dtype}")
         
-        # 🔧 使用 scheduler.get_velocity 将 v 转换为 x₀（与作者一致）
+        # 🔧 使用 scheduler.get_velocity 将 v 转换为 x₀
         model_pred = self.scheduler.get_velocity(model_output, noisy_video_latents, timesteps)
         
         logger.info(f"  5.2 model_pred (转换后): {model_pred.shape}, dtype: {model_pred.dtype}")
@@ -505,7 +505,7 @@ class CFCATrainer:
         # ==================== 6. 计算损失（全局损失，不使用 mask）====================
         logger.info(f"🔧 [6] 计算损失")
         
-        # 🔧 计算时间步加权（与作者一致）
+        # 🔧 计算时间步加权
         alphas_cumprod = self.scheduler.alphas_cumprod[timesteps].to(device=self.device)
         weights = 1 / (1 - alphas_cumprod)
         while len(weights.shape) < len(model_pred.shape):
@@ -513,13 +513,13 @@ class CFCATrainer:
         
         logger.info(f"  6.1 时间步加权 weights: {weights.shape}")
         
-        # 🔧 target 是干净的原始的 video_latents（与作者一致）
+        # 🔧 target 是干净的原始的 video_latents
         target = video_latents
         
         logger.info(f"  6.2 target (video_latents): {target.shape}")
         logger.info(f"  6.3 model_pred: {model_pred.shape}")
         
-        # 🔧 计算加权损失（与作者一致）
+        # 🔧 计算加权损失
         loss = (weights * (model_pred - target) ** 2).reshape(batch_size, -1)
         
         # 🔧 全局平均损失（不使用 mask，直接 mean）
@@ -530,7 +530,7 @@ class CFCATrainer:
         # 6.5 添加正则化
         regularization = torch.tensor(0.0, device=loss_diffusion.device, dtype=torch.float32)
         for name, param in self.transformer.named_parameters():
-            if 'CFCA_' in name and param.requires_grad:
+            if 'cfca_' in name and param.requires_grad:
                 regularization += (param.float() ** 2).mean()
         
         # 6.6 总损失
@@ -641,7 +641,7 @@ class CFCATrainer:
                 logger.info(f"   - 当前学习率: {current_lr:.2e}")
                 logger.info(f"=" * 60)
                 
-                # 🔧 保存最佳模型（与 train_diffattention.py 保持一致）
+                # 🔧 保存最佳模型
                 if avg_loss < best_loss:
                     best_loss = avg_loss
                     logger.info(f"🎉 发现更好模型！训练损失: {avg_loss:.6f}")
@@ -650,7 +650,7 @@ class CFCATrainer:
                     
                     # 🔧 删除旧的最佳权重文件（best目录只保留一个最新的）
                     import glob
-                    old_best_files = glob.glob(os.path.join(best_save_dir, "CFCA_epoch_*.pt"))
+                    old_best_files = glob.glob(os.path.join(best_save_dir, "cfca_epoch_*.pt"))
                     for old_file in old_best_files:
                         try:
                             os.remove(old_file)
@@ -659,7 +659,7 @@ class CFCATrainer:
                             logger.warning(f"⚠️ 删除旧权重失败: {e}")
                     
                     # 保存新的最佳权重，文件名包含epoch编号
-                    self.save_checkpoint(epoch, best_save_dir, filename=f'CFCA_epoch_{epoch+1}.pt', best_loss=best_loss)
+                    self.save_checkpoint(epoch, best_save_dir, filename=f'cfca_epoch_{epoch+1}.pt', best_loss=best_loss)
                     
             else:
                 logger.warning(f"⚠️ 警告：本 Epoch {epoch+1} 无有效样本训练，请检查数据集")
@@ -674,22 +674,22 @@ class CFCATrainer:
         """保存检查点 - 只保存可训练的参数"""
         os.makedirs(save_dir, exist_ok=True)
         
-        # 只保存 CFCA 相关的参数（包括 buffer）
-        CFCA_state = {}
+        # 只保存 cfca 相关的参数（包括 buffer）
+        cfca_state = {}
         
         # 1. 保存可训练参数 (Weights & Bias)
         for name, param in self.transformer.named_parameters():
             if param.requires_grad:
-                CFCA_state[name] = param.data.cpu()
+                cfca_state[name] = param.data.cpu()
         
         # 2. 保存相关的 Buffers (Running Mean/Var for BN)
         for name, buffer in self.transformer.named_buffers():
-            if "CFCA_" in name:
-                CFCA_state[name] = buffer.data.cpu()
+            if "cfca_" in name:
+                cfca_state[name] = buffer.data.cpu()
         
         checkpoint = {
             'epoch': epoch,
-            'CFCA_state_dict': CFCA_state,
+            'cfca_state_dict': cfca_state,
             'optimizer_state_dict': self.optimizer.state_dict(),
             'scheduler_state_dict': self.lr_scheduler.state_dict(),
             'config': self.config,
@@ -697,7 +697,7 @@ class CFCATrainer:
         }
         
         if filename is None:
-            filename = f'CFCA_epoch_{epoch+1}.pt'  # epoch+1 因为epoch从0开始
+            filename = f'cfca_epoch_{epoch+1}.pt'  # epoch+1 因为epoch从0开始
             
         save_path = os.path.join(save_dir, filename)
         torch.save(checkpoint, save_path)
@@ -712,11 +712,11 @@ class CFCATrainer:
             
         checkpoint = torch.load(checkpoint_path, map_location=self.device)
         
-        # 加载 CFCA 参数
+        # 加载 cfca 参数
         missing_keys = []
         transformer_state_dict = self.transformer.state_dict()
         
-        for name, param_data in checkpoint['CFCA_state_dict'].items():
+        for name, param_data in checkpoint['cfca_state_dict'].items():
             if name in transformer_state_dict:
                 transformer_state_dict[name].copy_(param_data.to(self.device))
                 logger.debug(f"✅ 已加载参数: {name}")
@@ -739,9 +739,19 @@ class CFCATrainer:
 def parse_args():
     """解析命令行参数"""
     parser = argparse.ArgumentParser(
-        description="CFCA Training Script",
+        description="cfca Training Script - 时序自回归模块训练",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
+使用示例:
+  # 从头开始训练（启用 cfca）
+  python train_cfca.py --enable_cfca
+  
+  # 从检查点恢复训练
+  python train_cfca.py --enable_cfca --resume_from_checkpoint checkpoints/cfca/cfca_checkpoint_epoch_10.pt
+  
+  # 完整参数示例
+  python train_cfca.py --enable_cfca --chunk_size 3 --ar_scale 0.2 --batch_size 1 --num_epochs 30
+        """
     )
     
     # 🔧 恢复训练配置
@@ -755,23 +765,23 @@ def parse_args():
     # 基础训练参数
     parser.add_argument('--batch_size', type=int, default=1, help='批次大小 (默认: 1)')
     parser.add_argument('--num_epochs', type=int, default=50, help='训练轮数 (默认: 50，小数据集需要更多epoch)')
-    parser.add_argument('--CFCA_lr', type=float, default=5e-5, help='CFCA 学习率 (默认: 5e-5，降低以防止梯度爆炸)')
+    parser.add_argument('--cfca_lr', type=float, default=5e-5, help='cfca 学习率 (默认: 5e-5，降低以防止梯度爆炸)')
     parser.add_argument('--gradient_accumulation_steps', type=int, default=4, help='梯度累积步数 (默认: 4)')
     
-    # 🔧 CFCA 模块参数
+    # 🔧 cfca 模块参数
     parser.add_argument(
-        '--enable_CFCA', 
+        '--enable_cfca', 
         action='store_true',
-        help='是否启用 CFCA 模块 (默认: False)'
+        help='是否启用 cfca 模块 (默认: False)'
     )
-    # 🔧 CFCA 超参数（针对17帧、139样本优化）
-    parser.add_argument('--chunk_size', type=int, default=4, help='CFCA chunk 大小 (默认: 4，17帧→VAE后5帧，去第1帧剩4帧正好1个chunk)')
-    parser.add_argument('--ar_scale', type=float, default=0.1, help='CFCA 残差系数 (默认: 0.1，降低以提高稳定性)')
-    parser.add_argument('--CFCA_num_heads', type=int, default=8, help='AutoRegressiveTransformer 头数 (默认: 8)')
-    parser.add_argument('--CFCA_ff_dim', type=int, default=1024, help='AutoRegressiveTransformer FF维度 (默认: 1024，降低以防止过拟合)')
-    parser.add_argument('--CFCA_num_layers', type=int, default=4, help='AutoRegressiveTransformer 层数 (默认: 4，降低以防止过拟合)')
-    parser.add_argument('--CFCA_patch_h', type=int, default=4, help='ARCrossAttention patch 高度 (默认: 4)')
-    parser.add_argument('--CFCA_patch_w', type=int, default=6, help='ARCrossAttention patch 宽度 (默认: 6)')
+    # 🔧 cfca 超参数（针对17帧、139样本优化）
+    parser.add_argument('--chunk_size', type=int, default=4, help='cfca chunk 大小 (默认: 4，17帧→VAE后5帧，去第1帧剩4帧正好1个chunk)')
+    parser.add_argument('--ar_scale', type=float, default=0.1, help='cfca 残差系数 (默认: 0.1，降低以提高稳定性)')
+    parser.add_argument('--cfca_num_heads', type=int, default=8, help='AutoRegressiveTransformer 头数 (默认: 8)')
+    parser.add_argument('--cfca_ff_dim', type=int, default=1024, help='AutoRegressiveTransformer FF维度 (默认: 1024，降低以防止过拟合)')
+    parser.add_argument('--cfca_num_layers', type=int, default=4, help='AutoRegressiveTransformer 层数 (默认: 4，降低以防止过拟合)')
+    parser.add_argument('--cfca_patch_h', type=int, default=4, help='ARCrossAttention patch 高度 (默认: 4)')
+    parser.add_argument('--cfca_patch_w', type=int, default=6, help='ARCrossAttention patch 宽度 (默认: 6)')
     
     return parser.parse_args()
 
@@ -787,7 +797,7 @@ def main():
     logger.info(f"   --batch_size: {args.batch_size}")
     logger.info(f"   --num_epochs: {args.num_epochs}")
     logger.info(f"   --gradient_accumulation_steps: {args.gradient_accumulation_steps}")
-    logger.info(f"   --enable_CFCA: {args.enable_CFCA}")
+    logger.info(f"   --enable_cfca: {args.enable_cfca}")
     logger.info(f"   --chunk_size: {args.chunk_size}")
     logger.info(f"   --ar_scale: {args.ar_scale}")
     logger.info("=" * 60)
@@ -795,14 +805,14 @@ def main():
     config = {
         # 模型配置
         'model_path': 'ckpts',
-        'CFCA_lr': args.CFCA_lr,
+        'cfca_lr': args.cfca_lr,
         'gradient_accumulation_steps': args.gradient_accumulation_steps,
         'weight_decay': 1e-3,        # 🔧 强正则化（139样本，需要强约束防止过拟合）
         'T_0': 1000,
         'batch_size': args.batch_size,
         'num_epochs': args.num_epochs,
         'save_every': 2,             # 🔧 每2轮保存一次（小数据集，降低保存频率）
-        'save_dir': './checkpoints/CFCA',
+        'save_dir': './checkpoints/cfca',
         
         # 🔧 视频数据配置
         'data_dir': 'data/DiffAttention',
@@ -811,15 +821,15 @@ def main():
         'debug_mode': True,
         'noised_image_dropout': 0.05,
         
-        # 🔧 CFCA 控制
-        'enable_CFCA': args.enable_CFCA,
-        'CFCA_chunk_size': args.chunk_size,
-        'CFCA_ar_scale': args.ar_scale,
-        'CFCA_num_heads': args.CFCA_num_heads,
-        'CFCA_ff_dim': args.CFCA_ff_dim,
-        'CFCA_num_layers': args.CFCA_num_layers,
-        'CFCA_patch_h': args.CFCA_patch_h,
-        'CFCA_patch_w': args.CFCA_patch_w,
+        # 🔧 cfca 控制
+        'enable_cfca': args.enable_cfca,
+        'cfca_chunk_size': args.chunk_size,
+        'cfca_ar_scale': args.ar_scale,
+        'cfca_num_heads': args.cfca_num_heads,
+        'cfca_ff_dim': args.cfca_ff_dim,
+        'cfca_num_layers': args.cfca_num_layers,
+        'cfca_patch_h': args.cfca_patch_h,
+        'cfca_patch_w': args.cfca_patch_w,
         
         # 恢复训练配置
         'resume_from_checkpoint': args.resume_from_checkpoint,
@@ -832,7 +842,7 @@ def main():
         logger.info("🔧 启用全局 DEBUG 模式")
     
     # 创建训练器
-    trainer = CFCATrainer(config)
+    trainer = cfcaTrainer(config)
     
     # 🔄 检查是否从检查点恢复训练
     start_epoch = 0
@@ -856,13 +866,13 @@ def main():
     config['best_loss'] = best_loss
     
     logger.info("=" * 60)
-    logger.info("🎯 CFCA 模块训练开始！")
+    logger.info("🎯 cfca 模块训练开始！")
     logger.info("=" * 60)
     logger.info("📝 训练配置:")
-    logger.info(f"   ✅ enable_CFCA: {config['enable_CFCA']}")
-    logger.info(f"   - Chunk Size: {config['CFCA_chunk_size']}")
-    logger.info(f"   - AR Scale: {config['CFCA_ar_scale']}")
-    logger.info(f"   - Learning Rate: {config['CFCA_lr']}")
+    logger.info(f"   ✅ enable_cfca: {config['enable_cfca']}")
+    logger.info(f"   - Chunk Size: {config['cfca_chunk_size']}")
+    logger.info(f"   - AR Scale: {config['cfca_ar_scale']}")
+    logger.info(f"   - Learning Rate: {config['cfca_lr']}")
     logger.info(f"   - Batch Size: {config['batch_size']}")
     logger.info(f"   - Epochs: {config['num_epochs']}")
     logger.info(f"   - Gradient Accumulation: {config['gradient_accumulation_steps']}")
@@ -906,7 +916,7 @@ def main():
             num_batches_per_epoch = len(train_dataloader)
             num_updates_per_epoch = (num_batches_per_epoch + accum_steps - 1) // accum_steps
             num_training_steps = config['num_epochs'] * num_updates_per_epoch
-            # 🔧 增加 warmup 比例到 15%（CFCA 是新模块，需要更长 warmup）
+            # 🔧 增加 warmup 比例到 15%（cfca 是新模块，需要更长 warmup）
             num_warmup_steps = int(num_training_steps * 0.15)
             
             if start_epoch == 0:

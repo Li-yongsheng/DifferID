@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 
 import os
 import torch
@@ -25,7 +26,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-class DiffAttentionTrainer:
+class DifferTrainer:
     def __init__(self, config: Dict[str, Any]):
         self.config = config
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -34,23 +35,23 @@ class DiffAttentionTrainer:
         self.setup_optimizer()
         
     def setup_model(self):
-        """设置模型，只训练 DiffAttention 模块"""
-        logger.info("🚀 加载 ConsisID 模型并启用 DiffAttention...")
+        """设置模型，只训练 Differ 模块"""
+        logger.info("🚀 加载 ConsisID 模型并启用 Differ...")
         
         # 加载预训练模型
         model_path = self.config.get('model_path', 'ckpts')
         
-        
+        # 🔧 加载 Scheduler（扩散调度器，.）
         from diffusers import CogVideoXDPMScheduler
         self.scheduler = CogVideoXDPMScheduler.from_pretrained(model_path, subfolder="scheduler")
         logger.info("✅ Scheduler (扩散调度器) 加载成功")
         
-        
+        # 创建 Transformer，启用 Differ
         transformer_kwargs = {
-            'torch_dtype': torch.bfloat16, 
-            'is_train_face': True,          
-            'enable_diffattention': self.config.get('enable_diffattention', False), 
-            'diffattn_interval': self.config.get('diffattn_interval', 20),  
+            'torch_dtype': torch.bfloat16,  # 与 face_enhancer 一致
+            'is_train_face': True,          # ✅ 启用 LFE
+            'enable_Differ': self.config.get('enable_Differ', False),  # 🔧 从配置读取，默认False
+            'diffattn_interval': self.config.get('diffattn_interval', 20),  # 🔧 从配置读取，默认20
             'is_kps': False,
             'LFE_num_querie': 32,
             'LFE_output_dim': 2048,
@@ -61,29 +62,54 @@ class DiffAttentionTrainer:
             model_path,
             subfolder="transformer",
             transformer_additional_kwargs=transformer_kwargs,
-        ).to(self.device, dtype=self.dtype)  
+        ).to(self.device, dtype=self.dtype)  # 🔧 关键修复：同时指定 device 和 dtype（.）
 
+        # 🔧 输出 Differ 状态
+        if self.config.get('enable_Differ', False):
+            logger.info("✅ Differ 已启用")
+        else:
+            logger.warning("⚠️ Differ 未启用（如需启用，请添加 --enable_Differ 参数）")
         
+        # 🔧 启用梯度检查点以节省显存（与 face_enhancer 一致）
+        self.transformer.enable_gradient_checkpointing()
+        logger.info("✅ 已启用梯度检查点 (Gradient Checkpointing)")
         
+        # 🔧 存储模型配置常量（用于 RoPE 等）
         self.model_config = self.transformer.config
 
-       
+        # ==================== 模型结构验证 ====================
         has_lfe = hasattr(self.transformer, 'local_facial_extractor')
         has_pca = hasattr(self.transformer, 'perceiver_cross_attention')
         
-       
+        # 🔧 验证：Differ 模块
         has_diffattn = False
         diffattn_count = 0
         diffattn_blocks = []
         
         for i, block in enumerate(self.transformer.transformer_blocks):
-            if hasattr(block, 'enable_diffattention') and block.enable_diffattention:
+            if hasattr(block, 'enable_Differ') and block.enable_Differ:
                 has_diffattn = True
                 diffattn_blocks.append(i)
         
+        # 统计 Differ 相关的参数数量
+        for name, module in self.transformer.named_modules():
+            if 'diff_attn' in name:
+                diffattn_count += 1
         
+        if has_diffattn:
+            logger.info(f"✅ [结构验证] Differ 模块初始化成功")
+            logger.info(f"   - 启用 Differ 的 Block: {diffattn_blocks}")
+            logger.info(f"   - 总计: {len(diffattn_blocks)}/42 个 Block 启用")
+            logger.info(f"   - 检测到的 Differ 相关组件数: {diffattn_count}")
+        else:
+            logger.warning(f"⚠️ [结构验证] Differ 模块未启用")
         
-       
+        if has_lfe and has_pca:
+            logger.info(f"✅ [结构验证] 身份保持模块初始化成功 (LFE + PCA)")
+        else:
+            logger.warning(f"⚠️ [结构验证] 身份保持模块状态异常")
+        
+        # 🔧 加载 VAE 模型（使用 CPU Offload 节省显存）
         logger.info("🔧 加载 VAE 模型...")
         try:
             self.vae = AutoencoderKLCogVideoX.from_pretrained(
@@ -127,18 +153,19 @@ class DiffAttentionTrainer:
         # 设置为训练模式（只有新增模块会训练），启用 Dropout（如果模型里有）和 LayerNorm/BatchNorm 的训练状态
         self.transformer.train()
         
-        logger.info("✅ 模型加载完成，只有 DiffAttention 模块可训练")
+        logger.info("✅ 模型加载完成，只有 Differ 模块可训练")
         
     def freeze_original_parameters(self):
+        """冻结原有参数，只训练 Differ 模块"""
         total_params = 0
         trainable_params = 0
         
         for name, param in self.transformer.named_parameters():
             total_params += param.numel()
             
-            # 只有 DiffAttention 相关的参数可以训练
+            # 只有 Differ 相关的参数可以训练
             if any(keyword in name for keyword in [
-                'diff_attn.',      
+                'diff_attn.',       # Differ 模块内部参数
                 'diff_attn_gate',   # 门控参数
             ]):
                 param.requires_grad = True
@@ -152,7 +179,8 @@ class DiffAttentionTrainer:
         logger.info(f"   可训练参数: {trainable_params:,}")
         logger.info(f"   训练比例: {100*trainable_params/total_params:.2f}%")
         
-        
+        if trainable_params == 0:
+            raise ValueError("❌ 没有找到可训练的 Differ 参数！请检查模型配置。")
             
     def setup_optimizer(self):
         """设置优化器，只优化可训练参数"""
@@ -189,7 +217,7 @@ class DiffAttentionTrainer:
         
         self.optimizer = optim.AdamW(
             param_groups,
-            betas=(0.9, 0.999),  # 🔧 与原作者保持一致 (默认值)
+            betas=(0.9, 0.999),  # 🔧 与原保持一致 (默认值)
             eps=1e-8
         )
         
@@ -218,7 +246,7 @@ class DiffAttentionTrainer:
     def train_step(self, batch: dict, batch_idx: int) -> float:
         """
         执行单个训练步骤 - 端到端扩散训练版本
-        使用 Mask-Guided Diffusion Loss 优化 DiffAttention
+        使用 Mask-Guided Diffusion Loss 优化 Differ
         """
         # ==================== 1. 获取数据 ====================
         logger.info(f"🔧 [1] 获取数据")
@@ -298,7 +326,7 @@ class DiffAttentionTrainer:
             video_latents = latents.permute(0, 2, 1, 3, 4)  # [B, C, T, H, W] -> [B, T, C, H, W]
             
             # 2. image_latents: 作为参考条件 (Image Condition)
-            # 🔧 完全按照原作者的方式构造 image_latents
+            # 🔧 完全按照原的方式构造 image_latents
             
             # 步骤1：取第一帧 [B, C, 1, H, W]
             image = video_input[:, :, :1].clone()
@@ -323,7 +351,7 @@ class DiffAttentionTrainer:
             latent_padding = image_latents.new_zeros(padding_shape)
             image_latents = torch.cat([image_latents, latent_padding], dim=1)  # [B, T, 16, H, W]
             
-            # ✅ 强制转换为 bfloat16（与原作者一致：先 float32 再 bfloat16）
+            # ✅ 强制转换为 bfloat16（.：先 float32 再 bfloat16）
             video_latents = video_latents.to(memory_format=torch.contiguous_format).float()
             video_latents = video_latents.to(dtype=self.dtype)  # [B, T, C, H, W]
             
@@ -401,11 +429,11 @@ class DiffAttentionTrainer:
         logger.info(f"✅ [3] T5 编码完成")
         
         # ==================== 3.5 提取原始维度（用于 RoPE）====================
-        # 🔧 在 padding 之前提取维度（与作者一致）
+        # 🔧 在 padding 之前提取维度（与一致）
         batch_size, num_frames, num_channels, height, width = video_latents.shape
         logger.info(f"🔧 [3.5] 提取原始维度: batch_size={batch_size}, num_frames={num_frames}, height={height}, width={width}")
         
-        # ==================== 3.6 Patch Size Padding（与原作者一致）====================
+        # ==================== 3.6 Patch Size Padding（.）====================
         # 🔧 添加 patch_size_t padding 逻辑
         patch_size_t = self.model_config.patch_size_t if hasattr(self.model_config, "patch_size_t") else None
         ncopy = 0  # 初始化 ncopy
@@ -426,7 +454,7 @@ class DiffAttentionTrainer:
                 first_frame = video_latents[:, :1, :, :, :]  # [B, 1, 16, H, W]
                 video_latents = torch.cat([first_frame.repeat(1, ncopy, 1, 1, 1), video_latents], dim=1)
                 
-                # 🔧 image_latents 补充 padding（与作者一致：在尾部追加）
+                # 🔧 image_latents 补充 padding（与一致：在尾部追加）
                 padding_shape = (video_latents.shape[0], video_latents.shape[1] - image_latents.shape[1], * video_latents.shape[2:])
                 latent_padding = image_latents.new_zeros(padding_shape)
                 image_latents = torch.cat([image_latents, latent_padding], dim=1)
@@ -490,7 +518,7 @@ class DiffAttentionTrainer:
         # ==================== 5. 添加噪声 ====================
         logger.info(f"🔧 [5] 开始添加噪声")
         
-        # 🔧 采样时间步（与作者一致：纯均匀分布）
+        # 🔧 采样时间步（与一致：纯均匀分布）
         timesteps = torch.randint(
             0, self.scheduler.config.num_train_timesteps, (batch_size,), device=video_latents.device
         )
@@ -501,12 +529,12 @@ class DiffAttentionTrainer:
         # Sample noise that will be added to the latents
         noise = torch.randn_like(video_latents)
         
-        # 🔧 使用 scheduler.add_noise 添加噪声（与作者一致）
+        # 🔧 使用 scheduler.add_noise 添加噪声（与一致）
         noisy_video_latents = self.scheduler.add_noise(video_latents, noise, timesteps)
         
         logger.info(f"  5.2 noisy_video_latents: {noisy_video_latents.shape}")
             
-        # 构造 I2V 输入（与作者一致）
+        # 构造 I2V 输入（与一致）
         noisy_model_input = torch.cat([noisy_video_latents, image_latents], dim=2)
         noisy_model_input = noisy_model_input.to(dtype=self.dtype)
         
@@ -515,7 +543,7 @@ class DiffAttentionTrainer:
         logger.info(f"✅ [5] 噪声添加完成")
         
         # ==================== 5.5 准备 RoPE ====================
-        # 🔧 使用原始的 num_frames（padding 之前提取的）来准备 RoPE（与作者一致）
+        # 🔧 使用原始的 num_frames（padding 之前提取的）来准备 RoPE（与一致）
         logger.info(f"🔧 [5.5] 使用latent帧数 num_frames={num_frames} 准备 RoPE")
         
         rope_base_height = self.model_config.sample_height * self.vae_scale_factor_spatial
@@ -550,9 +578,9 @@ class DiffAttentionTrainer:
         ofs_emb = None if ofs_embed_dim is None else noisy_model_input.new_full((1,), fill_value=2.0)
         
         # ==================== 6. DiT 前向传播 ====================
-        logger.info(f"🔧 [6] DiT 前向传播 (包含 LFE + DiffAttention)")
+        logger.info(f"🔧 [6] DiT 前向传播 (包含 LFE + Differ)")
         
-        # Predict the noise residual (与作者注释一致)
+        # Predict the noise residual (与注释一致)
         model_output = self.transformer(
                 hidden_states=noisy_model_input,
                 encoder_hidden_states=encoder_hidden_states,
@@ -566,7 +594,7 @@ class DiffAttentionTrainer:
         
         logger.info(f"  6.1 model_output: {model_output.shape}, dtype: {model_output.dtype}")
         
-        # 🔧 使用 scheduler.get_velocity 将 v 转换为 x₀（与作者一致）
+        # 🔧 使用 scheduler.get_velocity 将 v 转换为 x₀（与一致）
         model_pred = self.scheduler.get_velocity(model_output, noisy_video_latents, timesteps)
         
         logger.info(f"  6.2 model_pred (转换后): {model_pred.shape}, dtype: {model_pred.dtype}")
@@ -576,7 +604,7 @@ class DiffAttentionTrainer:
         # ==================== 7. 计算损失 ====================
         logger.info(f"🔧 [7] 计算损失")
         
-        # 🔧 计算时间步加权（与作者一致）
+        # 🔧 计算时间步加权（与一致）
         alphas_cumprod = self.scheduler.alphas_cumprod[timesteps].to(device=self.device)
         weights = 1 / (1 - alphas_cumprod)
         while len(weights.shape) < len(model_pred.shape):
@@ -584,13 +612,13 @@ class DiffAttentionTrainer:
         
         logger.info(f"  7.1 时间步加权 weights: {weights.shape}")
         
-        # 🔧 target 是干净的原始的 video_latents（与作者一致）
+        # 🔧 target 是干净的原始的 video_latents（与一致）
         target = video_latents
         
         logger.info(f"  7.2 target (video_latents): {target.shape}")
         logger.info(f"  7.3 model_pred: {model_pred.shape}")
         
-        # 🔧 计算加权损失（与作者一致）
+        # 🔧 计算加权损失（与一致）
         loss = (weights * (model_pred - target) ** 2).reshape(batch_size, -1)
         
         # 7.4 应用 Mask 加权
@@ -603,7 +631,7 @@ class DiffAttentionTrainer:
         assert loss.shape == dense_masks_latent.shape, \
             f"维度不匹配！loss: {loss.shape}, dense_masks_latent: {dense_masks_latent.shape}"
         
-        # 计算 Mask 加权损失（与作者的 mask loss 逻辑一致）
+        # 计算 Mask 加权损失（与的 mask loss 逻辑一致）
         loss_diffusion = (loss * dense_masks_latent).sum() / dense_masks_latent.sum()
             
         mask_coverage = dense_masks_latent.mean().item()
@@ -687,7 +715,7 @@ class DiffAttentionTrainer:
         }
         
         if filename is None:
-            filename = f'diffattention_epoch_{epoch+1}.pt'  # epoch+1 因为epoch从0开始
+            filename = f'Differ_epoch_{epoch+1}.pt'  # epoch+1 因为epoch从0开始
             
         save_path = os.path.join(save_dir, filename)
         torch.save(checkpoint, save_path)
@@ -731,10 +759,22 @@ class DiffAttentionTrainer:
 def parse_args():
     """解析命令行参数"""
     parser = argparse.ArgumentParser(
-        description="DiffAttention Training Script - 差分注意力模块训练",
+        description="Differ Training Script - 差分注意力模块训练",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-
+使用示例:
+  # 从头开始训练（启用 Differ，默认间隔20层）
+  python train_Differ.py --enable_Differ
+  
+  # 自定义 Differ 注入间隔（每10层注入一次）
+  python train_Differ.py --enable_Differ --diffattn_interval 10
+  
+  # 从检查点恢复训练
+  python train_Differ.py --enable_Differ --resume_from_checkpoint /path/to/checkpoint.pt
+  
+  # 完整参数示例
+  python train_Differ.py --enable_Differ --diffattn_interval 15 --batch_size 1 --num_epochs 50
+        """
     )
     
     # 🔧 恢复训练配置 - 核心参数
@@ -748,15 +788,15 @@ def parse_args():
     # 可选：其他常用参数（保持默认值，但允许命令行覆盖）
     parser.add_argument('--batch_size', type=int, default=1, help='批次大小 (默认: 1)')
     parser.add_argument('--num_epochs', type=int, default=30, help='训练轮数 (默认: 30，针对2000样本优化)')
-    parser.add_argument('--diff_attn_lr', type=float, default=3e-4, help='DiffAttention 学习率 (默认: 3e-4，新增模块需要较大学习率)')
+    parser.add_argument('--diff_attn_lr', type=float, default=3e-4, help='Differ 学习率 (默认: 3e-4，新增模块需要较大学习率)')
     parser.add_argument('--gradient_accumulation_steps', type=int, default=4, help='梯度累积步数 (默认: 4)')
-    parser.add_argument('--diffattn_interval', type=int, default=20, help='DiffAttention 注入间隔 - 每N层注入一次 (默认: 20)')
+    parser.add_argument('--diffattn_interval', type=int, default=20, help='Differ 注入间隔 - 每N层注入一次 (默认: 20)')
     
-    # 🔧 新增：DiffAttention 控制参数
+    # 🔧 新增：Differ 控制参数
     parser.add_argument(
-        '--enable_diffattention', 
+        '--enable_Differ', 
         action='store_true',  # 如果指定此参数，值为 True；否则为 False
-        help='是否启用 DiffAttention 模块 (默认: False，需要显式指定 --enable_diffattention 来启用)'
+        help='是否启用 Differ 模块 (默认: False，需要显式指定 --enable_Differ 来启用)'
     )
     
     return parser.parse_args()
@@ -774,13 +814,13 @@ def main():
     logger.info(f"   --num_epochs: {args.num_epochs}")
     logger.info(f"   --gradient_accumulation_steps: {args.gradient_accumulation_steps}")
     logger.info(f"   --diffattn_interval: {args.diffattn_interval}")
-    logger.info(f"   --enable_diffattention: {args.enable_diffattention}")
+    logger.info(f"   --enable_Differ: {args.enable_Differ}")
     logger.info("=" * 60)
     
     config = {
         # 模型配置
         'model_path': 'ckpts',  # 你的模型权重路径
-        'diff_attn_lr': args.diff_attn_lr,    # DiffAttention 学习率
+        'diff_attn_lr': args.diff_attn_lr,    # Differ 学习率
         'gradient_accumulation_steps': args.gradient_accumulation_steps, # 梯度累积
         'gate_lr': 1e-4,             # 门控参数学习率（新增模块，与主模块同量级）
         'weight_decay': 5e-4,        # 🔧 2000样本需要更强的正则化防止过拟合
@@ -788,19 +828,19 @@ def main():
         'batch_size': args.batch_size,             # 48G显存建议从1开始
         'num_epochs': args.num_epochs,
         'save_every': 1,             # 每1轮保存一次（保留历史）
-        'save_dir': './checkpoints/diffattention',
+        'save_dir': './checkpoints/Differ',
         
         # 🔧 视频数据配置
-        'data_dir': 'data/DiffAttention',    # 视频数据目录
+        'data_dir': 'data/Differ',    # 视频数据目录
         'max_num_frames': 13,                # 🔑 原始视频帧数（13帧 -> VAE编码后4帧，17-5，9-3）
         'num_workers': 0,                    # 数据加载进程数(避免CUDA冲突)
         'debug_mode': True,                  # 启用调试模式输出详细信息
-        'noised_image_dropout': 0.05,        # 🔧 Image Condition Dropout 概率（与原作者一致）
+        'noised_image_dropout': 0.05,        # 🔧 Image Condition Dropout 概率（.）
         'enable_mask_loss': True,            # 🔧 是否启用Mask加权Loss
         
-        # 🔧 DiffAttention 控制 - 从命令行参数获取
-        'enable_diffattention': args.enable_diffattention,
-        'diffattn_interval': args.diffattn_interval,  # DiffAttention 注入间隔
+        # 🔧 Differ 控制 - 从命令行参数获取
+        'enable_Differ': args.enable_Differ,
+        'diffattn_interval': args.diffattn_interval,  # Differ 注入间隔
         
         # 恢复训练配置 - 从命令行参数获取
         'resume_from_checkpoint': args.resume_from_checkpoint,
@@ -813,7 +853,7 @@ def main():
         logger.info("🔧 启用全局 DEBUG 模式")
     
     # 创建训练器
-    trainer = DiffAttentionTrainer(config)
+    trainer = DifferTrainer(config)
     
     # 🔄 检查是否从检查点恢复训练
     start_epoch = 0
@@ -842,7 +882,7 @@ def main():
     logger.info(f"🔍 最终 best_loss 值: {best_loss:.6f}")
     logger.info("=" * 60)
     
-    logger.info("🎯 DiffAttention 模块训练开始！")
+    logger.info("🎯 Differ 模块训练开始！")
     logger.info("📝 训练配置:")
     for key, value in config.items():
         logger.info(f"   {key}: {value}")
@@ -974,7 +1014,7 @@ def main():
                 
                 # 🔧 删除旧的最佳权重文件（best目录只保留一个最新的）
                 import glob
-                old_best_files = glob.glob(os.path.join(best_save_dir, "diffattention_epoch_*.pt"))
+                old_best_files = glob.glob(os.path.join(best_save_dir, "Differ_epoch_*.pt"))
                 for old_file in old_best_files:
                     try:
                         os.remove(old_file)
@@ -983,7 +1023,7 @@ def main():
                         logger.warning(f"⚠️ 删除旧权重失败: {e}")
                 
                 # 保存新的最佳权重，文件名包含epoch编号
-                trainer.save_checkpoint(epoch, best_save_dir, filename=f'diffattention_epoch_{epoch+1}.pt', best_loss=best_loss)
+                trainer.save_checkpoint(epoch, best_save_dir, filename=f'Differ_epoch_{epoch+1}.pt', best_loss=best_loss)
                     
         else:
             logger.warning(f"⚠️ Epoch {epoch+1} 没有有效批次数据")

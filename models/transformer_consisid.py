@@ -1,4 +1,3 @@
-# Based on ConsisID (https://github.com/PKU-YuanGroup/ConsisID), modified for DifferID.
 
 import glob
 import json
@@ -25,6 +24,8 @@ from diffusers.utils.torch_utils import maybe_allow_in_graph
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
+
+# =========================== cfca 组件 ===========================
 
 class RoPE(nn.Module):
     """
@@ -64,7 +65,10 @@ class RoPE(nn.Module):
 
 
 class SelfAttention(nn.Module):
+    """多头自注意力机制
     
+     注意：这个注意力机制在**通道维度 C**上做注意力，不是空间维度 HW
+    """
     def __init__(self, dim, num_heads):
         super().__init__()
         self.num_heads = num_heads
@@ -76,7 +80,17 @@ class SelfAttention(nn.Module):
         self.value = nn.Linear(dim, dim)
         self.out_proj = nn.Linear(dim, dim)
     
-    def forward(self, x, mask=None):
+    def forward(self, x, msk=None):
+        """
+        Args:
+            x: [B, F, C, HW] - 其中 HW = H * W (空间维度展平)
+        Returns:
+            out: [B, F, C, HW]
+            
+        注意：
+        - Linear 层作用在最后一个维度 HW 上
+        - 但 reshape 后，注意力实际上在通道维度 C 上计算
+        """
         B, F, C, HW = x.shape
         
         # Linear 层作用在 HW 维度上
@@ -90,13 +104,27 @@ class SelfAttention(nn.Module):
         k = k.view(B, F, self.num_heads, C // self.num_heads, HW)
         v = v.view(B, F, self.num_heads, C // self.num_heads, HW)
         
+        # 计算注意力分数：(C//heads) x (C//heads)
+        # ⚠️ 这里是通道间的注意力，不是空间注意力！
+        attn_score = torch.matmul(q, k.transpose(-2, -1))  # [B, F, heads, C//heads, C//heads]
+        
+        
+        attn_prob = torch.softmax(attn_score, dim=-1)  # [B, F, heads, C//heads, C//heads]
+        
+        # out: [B, F, heads, C//heads, HW]
+        out = torch.matmul(attn_prob, v)
+        
         # 还原形状
         out = out.transpose(2, 3).contiguous().view(B, F, C, HW)  # [B, F, C, HW]
         
         return self.out_proj(out)
 
 
-class FeedForward(nn.Module):
+class SimpleFeedForward(nn.Module):
+    """
+    简单的前馈网络
+    用于 Trans 内部
+    """
     def __init__(self, dim, ff_dim):
         super().__init__()
         self.fc1 = nn.Linear(dim, ff_dim)
@@ -110,7 +138,15 @@ class FeedForward(nn.Module):
         return x
 
 
-class CFCA(nn.Module):
+class Trans(nn.Module):
+    """
+    Args:
+        hidden_dim: 特征维度 (C * HW)
+        num_heads: 多头注意力头数
+        ff_dim: 前馈网络维度
+        num_layers: Transformer 层数
+        max_len: 最大序列长度
+    """
     def __init__(self, hidden_dim, num_heads, ff_dim, num_layers, max_len=5000):
         super().__init__()
         self.positional_encoding = RoPE(hidden_dim, max_len)
@@ -120,17 +156,10 @@ class CFCA(nn.Module):
             SelfAttention(hidden_dim, num_heads) for _ in range(num_layers)
         ])
         self.ff_layers = nn.ModuleList([
-            FeedForward(hidden_dim, ff_dim) for _ in range(num_layers)
+            SimpleFeedForward(hidden_dim, ff_dim) for _ in range(num_layers)
         ])
     
-    def forward(self, x, causal_mask=None):
-        """
-        Args:
-            x: [B, F, C, HW]
-            causal_mask: [F, F] causal mask
-        Returns:
-            x: [B, F, C, HW]
-        """
+    def forward(self, x, causal_msk=None):
         B, F, C, HW = x.shape
         
         # 添加位置编码
@@ -138,13 +167,22 @@ class CFCA(nn.Module):
         
         # 多层 Transformer
         for i in range(len(self.attn_layers)):
-            x = self.attn_layers[i](x, causal_mask) + x  # 残差连接
+            x = self.attn_layers[i](x, causal_msk) + x  # 残差连接
             x = self.ff_layers[i](x) + x  # 残差连接
         
         return x
 
 
-class CrossAttention(nn.Module):
+class CrossAtt(nn.Module):
+    """
+    Args:
+        dim: 输出特征维度 (C * patch_h * patch_w)
+        dim_head: 单头维度
+        heads: 多头数量
+        kv_dim: Key/Value 的特征维度
+        patch_h: Patch 高度
+        patch_w: Patch 宽度
+    """
     def __init__(self, *, dim=3072, dim_head=128, heads=16, kv_dim=4096, patch_h=4, patch_w=6):
         super().__init__()
         self.dim_head = dim_head
@@ -212,15 +250,22 @@ class CrossAttention(nn.Module):
     def _patchify_spatial(self, tensor, patch_h, patch_w):
         """[B, F, C, H, W] -> [B, F, NP, C*patch_h*patch_w]"""
         B, F, C, H, W = tensor.shape
+        assert H % patch_h == 0 and W % patch_w == 0, f"H={H}, W={W} must be divisible by patch_h={patch_h}, patch_w={patch_w}"
+        
+        nh = H // patch_h
+        nw = W // patch_w
         tensor = tensor.view(B, F, C, nh, patch_h, nw, patch_w)
         tensor = tensor.permute(0, 1, 3, 5, 2, 4, 6).contiguous()
         tensor = tensor.view(B, F, nh * nw, C * patch_h * patch_w)
         return tensor
     
     def _unpatchify_spatial(self, x_patch, C, H, W, patch_h, patch_w):
+        """[B, F, NP, C*patch_h*patch_w] -> [B, F, C, H, W]"""
+        B, F, NP, patch_dim = x_patch.shape
         nh = H // patch_h
         nw = W // patch_w
         assert NP == nh * nw, f"NP={NP} must equal nh*nw={nh*nw}"
+        
         x_patch = x_patch.view(B, F, nh, nw, C, patch_h, patch_w)
         x_patch = x_patch.permute(0, 1, 4, 2, 5, 3, 6).contiguous()
         out = x_patch.view(B, F, C, H, W)
@@ -233,6 +278,7 @@ class CrossAttention(nn.Module):
         tensor = tensor.reshape(b, n, heads, dim_head)
         tensor = tensor.permute(0, 2, 1, 3)
         return tensor
+
 
 class LayerNorm2D(nn.Module):
     """LayerNorm for channels of 2D tensor(B C H W)"""
@@ -436,8 +482,47 @@ class FFN(nn.Module):
         return x
 
 
+
+class RMSNormDiffAttn(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6, elementwise_affine: bool = True):
+        super().__init__()
+        self.dim = dim
+        self.eps = eps
+        if elementwise_affine:
+            self.weight = nn.Parameter(torch.ones(dim))
+        else:
+            self.register_parameter('weight', None)
+
+    def _norm(self, x):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        output = self._norm(x.float()).type_as(x)
+        if self.weight is not None:
+            output = output * self.weight
+        return output
+
+
 class Differ(nn.Module):
-   
+    """
+    【核心原理】：
+    给定输入 X，计算：
+    1. Q, K, V 的线性投影
+    2. 将 Q 和 K 分成两部分：Q₁/Q₂ 和 K₁/K₂
+    3. 计算两个注意力图：A₁ = softmax(Q₁K₁ᵀ), A₂ = softmax(Q₂K₂ᵀ)
+    4. 计算可学习的 λ：λ = exp(λ_q1·λ_k1) - exp(λ_q2·λ_k2) + λ_init
+    5. 差分注意力：Output = (A₁ - λ·A₂)·V
+    6. Headwise RMSNorm + 输出投影
+    
+    【为什么适合与 attn1 并联？】
+    - attn1: 标准交叉注意力，负责全局语义建模（文本↔视频）
+    - Differ: 差分注意力，负责去噪和特征锐化
+    - 门控融合：让模型自适应地平衡两者的贡献
+    
+    【与原始 Transformer Attention 的区别】：
+    1. 原始：单个注意力图 A = softmax(QKᵀ)
+    2. Differ：差分 A_diff = A₁ - λ·A₂（类似"信号 - 噪声"）
+    """
     def __init__(
         self, 
         dim: int,                      # 特征维度（如 1920）
@@ -486,7 +571,21 @@ class Differ(nn.Module):
 
     def _sliced_attention(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, 
                           B: int, N: int) -> torch.Tensor:
-       
+        """
+        分块注意力计算（显存优化版本）
+        
+        将序列分成多个块，逐块计算注意力，避免产生完整的 [N, N] 注意力矩阵
+        
+        Args:
+            q: Query [B, 2*effective_heads, N, head_dim]
+            k: Key [B, 2*effective_heads, N, head_dim]
+            v: Value [B, effective_heads, N, 2*head_dim]
+            B: batch size
+            N: 序列长度
+        
+        Returns:
+            注意力输出 [B, effective_heads, N, 2*head_dim]
+        """
         # 计算 lambda（只需计算一次）
         lambda_1 = torch.exp(torch.sum(self.lambda_q1 * self.lambda_k1))
         lambda_2 = torch.exp(torch.sum(self.lambda_q2 * self.lambda_k2))
@@ -525,6 +624,18 @@ class Differ(nn.Module):
         return attn_output
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        前向传播
+        
+        Args:
+            x: 输入张量 [B, N, dim]
+                - B: batch size
+                - N: 序列长度（文本 + 视频 token 数）
+                - dim: 特征维度（如 1920）
+        
+        Returns:
+            输出张量 [B, N, dim]
+        """
         B, N, _ = x.shape
         
         # ==================== 1. Q/K/V 投影 ====================
@@ -1408,7 +1519,6 @@ class LocalFacialExtractor(nn.Module):
         return latents
 
 
-
 class PerceiverCrossAttention(nn.Module):
     """
     PerceiverCrossAttention - 用于将 LFE 输出注入到视频 token 中的交叉注意力模块
@@ -1429,7 +1539,7 @@ class PerceiverCrossAttention(nn.Module):
        - 作用：让视频 token"询问"LFE 提取的面部特征，注入身份信息
     
     【在 ConsisID 中的使用位置】：
-    在 Transformer3DModel 的 forward 方法中，每隔 cross_attn_interval 层，
+    在 ConsisIDTransformer3DModel 的 forward 方法中，每隔 cross_attn_interval 层，
     会调用 PerceiverCrossAttention 将 LFE 输出注入到视频 token 中：
     ```
     hidden_states = hidden_states + self.local_face_scale * self.perceiver_cross_attention[ca_idx](
@@ -1542,70 +1652,9 @@ class PerceiverCrossAttention(nn.Module):
         # 输入维度：inner_dim (2048)
         # 输出维度：dim (3072) - 与输入视频 token 的维度相同
         # 无偏置项（bias=False）
-        self.to_out = nn.Linear(inner_dim, dim, bias=False)
-        
-        # ==================== 🆕 MoH 模块（条件创建）====================
-        # 参考 Mona 的模式（ConsisIDBlock 第 2325-2328 行）
-        # 参考 Differ 的模式（ConsisIDBlock 第 2331-2345 行）
-        self.enable_moh = enable_moh
-        
-        if self.enable_moh:
-            # 🔑 自动配置：如果未指定，则与 Perceiver 保持一致
-            # 【Top-K 设计】：为了实现真正的稀疏选择，路由头候选池应该大于实际激活数量
-            # 方案：增加 MoH 的总头数，让路由头候选池 > 实际激活的路由头
-            moh_num_heads_actual = moh_num_heads if moh_num_heads is not None else (heads + 8)  # 16 → 24
-            moh_head_dim_actual = moh_head_dim if moh_head_dim is not None else dim_head
-            moh_shared_head_actual = moh_shared_head if moh_shared_head is not None else (heads // 2)  # 固定 8
-            moh_routed_head_actual = moh_routed_head if moh_routed_head is not None else (heads // 2)  # 固定 8
+        self.to_out = nn.Linear(inner_dim, dim, bias=False)    
             
-            # 【配置说明】：
-            # - 总头数: 24（比 Perceiver 的 16 多）
-            # - 共享头: 8（所有 token 共享）
-            # - 路由头候选池: 24 - 8 = 16
-            # - 实际激活: 8（Top-K 选择）
-            # - 稀疏性: 8/16 = 50% ✅（每个 token 只使用一半的路由头）
             
-            # 验证配置
-            assert moh_shared_head_actual + moh_routed_head_actual <= moh_num_heads_actual, \
-                f"MoH 配置错误：shared_head({moh_shared_head_actual}) + routed_head({moh_routed_head_actual}) > num_heads({moh_num_heads_actual})"
-            
-            # 验证 Top-K 稀疏性（确保有选择性）
-            candidate_pool = moh_num_heads_actual - moh_shared_head_actual
-            if moh_routed_head_actual >= candidate_pool:
-                import logging
-                logger = logging.getLogger(__name__)
-                logger.warning(f"⚠️ MoH Top-K 配置：routed_head({moh_routed_head_actual}) >= 候选池({candidate_pool})，"
-                             f"将激活所有路由头，失去稀疏性！建议增加 num_heads 或减少 routed_head。")
-            
-            # 创建 MoHCrossAttention 模块
-            self.moh_cross_attention = MoHCrossAttention(
-                query_dim=dim,           # 3072（与 Perceiver 的 to_q 输入一致）
-                kv_dim=kv_dim,           # 2048（与 Perceiver 的 to_kv 输入一致）
-                num_heads=moh_num_heads_actual,
-                head_dim=moh_head_dim_actual,
-                shared_head=moh_shared_head_actual,
-                routed_head=moh_routed_head_actual,
-                qkv_bias=moh_qkv_bias,
-                attn_drop=moh_attn_drop,
-                proj_drop=moh_proj_drop,
-            )
-            
-            # 🔧 门控参数初始化为 0.0（参考 Differ 第 2345 行）
-            # 训练初期，MoH 的输出是随机的，门控为 0 可以保护预训练的 Perceiver
-            # 随着训练进行，门控会逐渐增大，让 MoH 发挥作用
-            self.moh_gate = nn.Parameter(torch.tensor(0.0))
-            
-            # 🔍 打印 MoH 配置（调试用）
-            import logging
-            logger = logging.getLogger(__name__)
-            candidate_pool = moh_num_heads_actual - moh_shared_head_actual
-            sparsity = moh_routed_head_actual / candidate_pool if candidate_pool > 0 else 1.0
-            logger.info(f"🔧 [PerceiverCrossAttention] MoH 已启用:")
-            logger.info(f"   - 总头数: {moh_num_heads_actual}, 头维度: {moh_head_dim_actual}")
-            logger.info(f"   - 共享头: {moh_shared_head_actual} (始终激活)")
-            logger.info(f"   - 路由头候选池: {candidate_pool}")
-            logger.info(f"   - Top-K 激活: {moh_routed_head_actual}")
-            logger.info(f"   - 稀疏性: {sparsity:.1%} (每个 token 激活 {moh_routed_head_actual}/{candidate_pool} 个路由头)")
 
     def forward(self, image_embeds: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         """
@@ -1804,31 +1853,6 @@ class PerceiverCrossAttention(nn.Module):
         # 其中 self.local_face_scale 是一个可学习的缩放因子，控制身份注入的强度
         perceiver_output = self.to_out(out)
         
-        # ==================== 🆕 MoH 并联分支 ====================
-        # 参考 Differ 的判断方式（ConsisIDBlock 第 2400 行）
-        # 参考 Differ 的门控融合（ConsisIDBlock 第 2416-2417 行）
-        if self.enable_moh:
-            # 🔧 MoH 的 CFG 适配（只在启用 MoH 时执行，不影响原有逻辑）
-            # 使用归一化后的 image_embeds，确保与 Perceiver 主分支一致
-            image_embeds_moh = image_embeds
-            
-            # 【问题】：CFG 推理时，hidden_states 的 batch_size 会翻倍（条件+无条件分支），
-            #          但 image_embeds 只有一份，导致维度不匹配
-            # 【解决】：简单 repeat，让两个分支都使用相同的面部特征（与训练时一致）
-            if image_embeds_moh.shape[0] != hidden_states.shape[0]:
-                repeat_times = hidden_states.shape[0] // image_embeds_moh.shape[0]
-                # 简单 repeat（与 Perceiver 主分支的 PyTorch 自动 broadcast 等价）
-                # 这样两个分支看到的输入完全一致
-                image_embeds_moh = image_embeds_moh.repeat(repeat_times, 1, 1)
-            
-            # MoH 交叉注意力（使用归一化且 CFG 适配后的输入）
-            moh_output = self.moh_cross_attention(image_embeds_moh, hidden_states)
-            
-            # 🎯 关键：门控融合 Perceiver 和 MoH 的输出
-            # 公式：output = perceiver_output + gate * moh_output
-            # 门控初始化为 0，训练过程中逐渐增大，让 MoH 逐步发挥作用
-            perceiver_output = perceiver_output + self.moh_gate * moh_output
-        
         return perceiver_output
 
 
@@ -1943,6 +1967,7 @@ class ConsisIDBlock(nn.Module):
             bias=ff_bias,           # 是否使用偏置
         )
 
+
         # ==================== 新增：Differ 模块 ====================
         if self.enable_Differ:
             # 实例化 Differ，与 attn1 并联使用
@@ -2032,6 +2057,7 @@ class ConsisIDBlock(nn.Module):
             attn_hidden_states = attn_hidden_states + self.diff_attn_gate * diff_attn_hidden_states
             attn_encoder_hidden_states = attn_encoder_hidden_states + self.diff_attn_gate * diff_attn_encoder_hidden_states
         
+        
         #残差连接
         hidden_states = hidden_states + gate_msa * attn_hidden_states
         encoder_hidden_states = encoder_hidden_states + enc_gate_msa * attn_encoder_hidden_states
@@ -2054,40 +2080,12 @@ class ConsisIDBlock(nn.Module):
         hidden_states = hidden_states + gate_ff * ff_output_video  # 视频部分：融合原始特征和 FFN 输出
         encoder_hidden_states = encoder_hidden_states + enc_gate_ff * ff_output_text  # 文本部分
 
-        # ==================== 第2步：Mona 增强（串联：处理融合后的完整特征）====================
-        # 🔧 论文设计：Mona 在残差之后，处理 identity + FFN_output 的融合特征
-        # 参考 swin_transformer_mona.py 第 327、342 行
-        if self.enable_mona:
-            # 1. 提取融合后的视频特征（包含原始信息 + FFN 变换）
-            B, N_v, C = hidden_states.shape
-            H, W = self.grid_h, self.grid_w
-            
-            # 2. 计算时间帧数 T：N_v = T * H * W
-            T = N_v // (H * W)
-            if N_v % (H * W) != 0:
-                # 保护：如果不能整除，可能是因为 padding
-                pass
-                
-            # 3. 重塑为 [B*T, H*W, C] 以适应 Mona 的 2D 处理（将每一帧视为独立的图）
-            # [B, T*H*W, C] -> [B, T, H*W, C] -> [B*T, H*W, C]
-            video_mona_input = hidden_states.view(B, T, H * W, C).reshape(B * T, H * W, C)
-            
-            # 4. 通过 Mona 模块（内部包含多尺度卷积 + 残差）
-            mona_output = self.mona(video_mona_input, hw_shapes=(H, W))  # [B*T, H*W, C]
-            
-            # 5. 恢复形状 [B, N_v, C]
-            mona_output = mona_output.view(B, T, H * W, C).reshape(B, N_v, C)
-            
-            # 6. 🔧 关键：Mona 的输出直接覆盖 hidden_states（串联设计）
-            # 论文中 Mona 内部已有残差：return identity + project2
-            # 所以这里直接替换即可，不需要额外的门控融合
-            hidden_states = mona_output
 
         # ==================== 返回更新后的隐藏状态 ====================
         return hidden_states, encoder_hidden_states
 
 
-class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
+class ConsisIDTransformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
 
     # ==================== 类属性配置 ====================
     _skip_layerwise_casting_patterns = ["patch_embed", "norm"]  # 跳过这些层的类型转换
@@ -2168,15 +2166,15 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
         sab_groups: int = None,               # SAB groups（默认 None，会自动设为 dim // 32）
         sab_scale: float = 0.0,               # SAB 输出的缩放系数（零初始化）
         enable_face_enhancer: bool = False,   # 🔧 是否启用 Face Enhancer（默认关闭，通过命令行控制）
-        # 🆕 新增：CFCA (Temporal Autoregressive Module) 配置
-        enable_CFCA: bool = False,             # 是否启用 CFCA 模块（默认关闭）
-        CFCA_chunk_size: int = 3,              # CFCA 的 chunk 大小（每个块的帧数）
-        CFCA_ar_scale: float = 0.2,            # CFCA 的残差系数
-        CFCA_num_heads: int = 8,               # CFCA 的注意力头数
-        CFCA_ff_dim: int = 2048,               # CFCA 的前馈网络维度
-        CFCA_num_layers: int = 6,              # CFCA 的层数
-        CFCA_patch_h: int = 4,                 # CrossAttention 的 patch 高度
-        CFCA_patch_w: int = 6,                 # CrossAttention 的 patch 宽度
+        # 🆕 新增：cfca (Temporal Autoregressive Module) 配置
+        enable_cfca: bool = False,             # 是否启用 cfca 模块（默认关闭）
+        cfca_chunk_size: int = 3,              # cfca 的 chunk 大小（每个块的帧数）
+        cfca_ar_scale: float = 0.2,            # cfca 的残差系数
+        cfca_num_heads: int = 8,               # Trans 的注意力头数
+        cfca_ff_dim: int = 2048,               # Trans 的前馈网络维度
+        cfca_num_layers: int = 6,              # Trans 的层数
+        cfca_patch_h: int = 4,                 # CrossAtt 的 patch 高度
+        cfca_patch_w: int = 6,                 # CrossAtt 的 patch 宽度
     ):
         """
         初始化 ConsisID Transformer 3D 模型。
@@ -2208,8 +2206,20 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
         # 3. 确保模型各层之间的维度匹配
         inner_dim = num_attention_heads * attention_head_dim
 
+        # 验证位置编码配置的合理性
+        if not use_rotary_positional_embeddings and use_learned_positional_embeddings:
+            raise ValueError(
+                "There are no ConsisID checkpoints available with disable rotary embeddings and learned positional "
+                "embeddings. If you're using a custom model and/or believe this should be supported, please open an "
+                "issue at https://github.com/huggingface/diffusers/issues."
+            )
+
+        # 新增：保存 Mona 配置
+        self.enable_mona = enable_mona
         # 新增：保存 Differ 配置
         self.enable_Differ = enable_Differ
+        # 新增：保存 Face Enhancer 配置
+        self.enable_face_enhancer = enable_face_enhancer
 
         # ==================== 第1步：Patch Embedding 层 ====================
         # 这个层负责将输入的视频潜在表示（latents）和文本嵌入（text embeddings）转换为序列格式
@@ -2291,7 +2301,7 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
         diffattn_blocks = [] 
         # 用于存储所有 Transformer 块
         self.transformer_blocks = nn.ModuleList()
-        # 这里的num_layers是42，不是30，[本地项目路径]，
+        # 这里的num_layers是42，不是30，D:\Zotera\project\在FAM模块基础上加模块\EfficientViMBlock加上Mona\ckpts\transformer\config.json有写，
         # 所以会创建42个ConsisIDBlock
         
         # 统计启用的层
@@ -2308,7 +2318,7 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
             if enable_sparse_this_block:
                 sparse_video_blocks.append(i)
             
-            #ConsisIDBlock、Transformer3DModel两个类在同一个文件 transformer_consisid.py 中
+            #ConsisIDBlock、ConsisIDTransformer3DModel两个类在同一个文件 transformer_consisid.py 中
             #同一模块内的类可以直接使用
             #这是 Python 的正常行为，不是特殊用法
             block = ConsisIDBlock(
@@ -2341,6 +2351,14 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
             logger.info(f"   - 间隔: 每 {diffattn_interval} 层注入一次")
             logger.info(f"   - 启用的层: {diffattn_blocks}")
             logger.info(f"   - 总计: {len(diffattn_blocks)}/{num_layers} 层启用 Differ")
+        
+        # 🔧 打印 SparseVideoAttention 启用信息
+        if enable_sparse_video_attn:
+            logger.info(f"✅ [SparseVideoAttention] 隔层注入已配置:")
+            logger.info(f"   - 间隔: 每 {sparse_interval} 层注入一次")
+            logger.info(f"   - 启用的层: {sparse_video_blocks}")
+            logger.info(f"   - 总计: {len(sparse_video_blocks)}/{num_layers} 层启用 SparseVideoAttention")
+            logger.info(f"   - 稀疏度: k1={sparse_k1} (保留{100/sparse_k1:.0f}%), k2={sparse_k2} (保留{100/sparse_k2:.0f}%)")
         
         # 最终的层归一化，在所有 Transformer 块之后应用
         self.norm_final = nn.LayerNorm(inner_dim, norm_eps, norm_elementwise_affine)
@@ -2399,6 +2417,28 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
             self.cross_attn_kv_dim = int(self.inner_dim / 3 * 2)  # Key-Value 的维度
             self.local_face_scale = local_face_scale  # 面部特征的缩放因子，控制面部特征的影响强度
             
+            # ========== SAB 模块配置（如果启用）==========
+            # 保存 SAB 相关配置为实例属性，供 _init_face_inputs 使用
+            self.enable_sab = enable_sab
+            self.sab_interval = sab_interval
+            self.sab_start_layer = sab_start_layer
+            self.num_sab_injections = num_sab_injections  # 🔑 SAB 注入次数上限
+            self.sab_aggregator_heads = sab_aggregator_heads
+            self.sab_groups = sab_groups
+            self.sab_scale_init = sab_scale  # 初始缩放值
+            self.num_layers = num_layers  # 总层数（用于计算 SAB Block 数量）
+            
+            # ========== 🆕 MoH 模块配置 ==========
+            # 保存 MoH 相关配置为实例属性，供 _init_face_inputs 使用
+            self.enable_moh = enable_moh
+            self.moh_interval = moh_interval  # 🔑 MoH 启用间隔
+            
+            # 🔑 如果未指定，使用 Perceiver 的配置（默认保持一致）
+            self.moh_num_heads = moh_num_heads if moh_num_heads is not None else self.cross_attn_num_heads
+            self.moh_head_dim = moh_head_dim if moh_head_dim is not None else self.cross_attn_dim_head
+            self.moh_shared_head = moh_shared_head if moh_shared_head is not None else (self.moh_num_heads // 2)
+            self.moh_routed_head = moh_routed_head if moh_routed_head is not None else (self.moh_num_heads // 2)
+            
             # ========== 初始化面部模块 ==========
             # 调用 _init_face_inputs() 来创建 LFE 和交叉注意力模块
             self._init_face_inputs()
@@ -2406,79 +2446,73 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
         # 梯度检查点：用于在训练时节省显存（默认关闭）
         self.gradient_checkpointing = False
         
+        # ==================== 第6步：cfca (Temporal Autoregressive Module) 配置 ====================
+        # cfca 用于增强时序一致性，在 latent 空间对视频帧进行自回归建模
+        self.enable_cfca = enable_cfca
         
-        # CFCA 用于增强时序一致性，在 latent 空间对视频帧进行自回归建模
-        self.enable_CFCA = enable_CFCA
-        
-        if enable_CFCA:
-            logger.info("🚀 [CFCA 初始化] 开始初始化 Temporal Autoregressive Module...")
+        if enable_cfca:
+            logger.info("🚀 [cfca 初始化] 开始初始化 Temporal Autoregressive Module...")
             
             # ==================== 关键参数验证 ====================
             # ⚠️ C 必须能被 num_heads 整除，否则 SelfAttention 的 reshape 会失败
-            if out_channels % CFCA_num_heads != 0:
+            if out_channels % cfca_num_heads != 0:
                 raise ValueError(
-                    f"❌ CFCA 参数错误：out_channels ({out_channels}) 必须能被 CFCA_num_heads ({CFCA_num_heads}) 整除！\n"
-                    f"   当前 out_channels // CFCA_num_heads = {out_channels / CFCA_num_heads:.2f}\n"
-                    f"   建议的 CFCA_num_heads 值：{[i for i in [1, 2, 4, 8, 16] if out_channels % i == 0]}"
+                    f"❌ cfca 参数错误：out_channels ({out_channels}) 必须能被 cfca_num_heads ({cfca_num_heads}) 整除！\n"
+                    f"   当前 out_channels // cfca_num_heads = {out_channels / cfca_num_heads:.2f}\n"
+                    f"   建议的 cfca_num_heads 值：{[i for i in [1, 2, 4, 8, 16] if out_channels % i == 0]}"
                 )
             
             # 验证 sample_height 和 sample_width 能被 patch 大小整除
-            if sample_height % CFCA_patch_h != 0 or sample_width % CFCA_patch_w != 0:
+            if sample_height % cfca_patch_h != 0 or sample_width % cfca_patch_w != 0:
                 raise ValueError(
-                    f"❌ CFCA 参数错误：sample_height ({sample_height}) 和 sample_width ({sample_width}) "
-                    f"必须能被 patch 大小 ({CFCA_patch_h}, {CFCA_patch_w}) 整除！"
+                    f"❌ cfca 参数错误：sample_height ({sample_height}) 和 sample_width ({sample_width}) "
+                    f"必须能被 patch 大小 ({cfca_patch_h}, {cfca_patch_w}) 整除！"
                 )
             
-            # 保存 CFCA 配置
-            self.CFCA_chunk_size = CFCA_chunk_size
-            self.CFCA_ar_scale = CFCA_ar_scale
+            # 保存 cfca 配置
+            self.cfca_chunk_size = cfca_chunk_size
+            self.cfca_ar_scale = cfca_ar_scale
             
-            # 计算 CFCA 的 hidden_dim
-            # 🔧 关键修正：hidden_dim 应该是 H * W，而不是 C * H * W
-            # 因为输入到 CFCA 的形状是 [B, F, C, H*W]
-            # Linear 层作用在最后一个维度（H*W）上
-            # 对于 ConsisID: sample_height=60, sample_width=90
-            # hidden_dim = H * W = 60 * 90 = 5400
-            CFCA_hidden_dim = sample_height * sample_width
+            cfca_hidden_dim = sample_height * sample_width
             
-            # 初始化 CFCA
-            self.CFCA_auto_regressive_transformer = CFCA(
-                hidden_dim=CFCA_hidden_dim,
-                num_heads=CFCA_num_heads,
-                ff_dim=CFCA_ff_dim,
-                num_layers=CFCA_num_layers,
+            # 初始化 Trans
+            self.cfca_auto_regressive_transformer = Trans(
+                hidden_dim=cfca_hidden_dim,
+                num_heads=cfca_num_heads,
+                ff_dim=cfca_ff_dim,
+                num_layers=cfca_num_layers,
                 max_len=5000
             )
             
-            # 初始化 CrossAttention
+            # 初始化 CrossAtt
             # dim 和 kv_dim 都是 C * patch_h * patch_w
-            CFCA_patch_dim = out_channels * CFCA_patch_h * CFCA_patch_w
-            self.CFCA_ar_cross_attention = CrossAttention(
-                dim=CFCA_patch_dim,
+            cfca_patch_dim = out_channels * cfca_patch_h * cfca_patch_w
+            self.cfca_ar_cross_attention = CrossAtt(
+                dim=cfca_patch_dim,
                 dim_head=128,
                 heads=16,
-                kv_dim=CFCA_patch_dim,
-                patch_h=CFCA_patch_h,
-                patch_w=CFCA_patch_w
+                kv_dim=cfca_patch_dim,
+                patch_h=cfca_patch_h,
+                patch_w=cfca_patch_w
             )
             
-            logger.info(f"✅ [CFCA 初始化] CFCA 模块初始化成功")
-            logger.info(f"   - Chunk Size: {CFCA_chunk_size}")
-            logger.info(f"   - AR Scale: {CFCA_ar_scale}")
-            logger.info(f"   - Hidden Dim (H*W): {CFCA_hidden_dim} ({sample_height} * {sample_width})")
+            logger.info(f"✅ [cfca 初始化] cfca 模块初始化成功")
+            logger.info(f"   - Chunk Size: {cfca_chunk_size}")
+            logger.info(f"   - AR Scale: {cfca_ar_scale}")
+            logger.info(f"   - Hidden Dim (H*W): {cfca_hidden_dim} ({sample_height} * {sample_width})")
             logger.info(f"   - Latent Shape: [B, T, C={out_channels}, H={sample_height}, W={sample_width}]")
-            logger.info(f"   - CFCA:")
-            logger.info(f"     - Input Shape: [B, F, C={out_channels}, HW={CFCA_hidden_dim}]")
-            logger.info(f"     - Num Heads: {CFCA_num_heads}")
-            logger.info(f"     - FF Dim: {CFCA_ff_dim}")
-            logger.info(f"     - Num Layers: {CFCA_num_layers}")
-            logger.info(f"   - CrossAttention:")
-            logger.info(f"     - Patch Size: ({CFCA_patch_h}, {CFCA_patch_w})")
-            logger.info(f"     - Patch Dim: {CFCA_patch_dim} (C={out_channels} * {CFCA_patch_h} * {CFCA_patch_w})")
+            logger.info(f"   - Trans:")
+            logger.info(f"     - Input Shape: [B, F, C={out_channels}, HW={cfca_hidden_dim}]")
+            logger.info(f"     - Num Heads: {cfca_num_heads}")
+            logger.info(f"     - FF Dim: {cfca_ff_dim}")
+            logger.info(f"     - Num Layers: {cfca_num_layers}")
+            logger.info(f"   - CrossAtt:")
+            logger.info(f"     - Patch Size: ({cfca_patch_h}, {cfca_patch_w})")
+            logger.info(f"     - Patch Dim: {cfca_patch_dim} (C={out_channels} * {cfca_patch_h} * {cfca_patch_w})")
             logger.info(f"     - Heads: 16, Dim Head: 128")
         else:
-            self.CFCA_auto_regressive_transformer = None
-            self.CFCA_ar_cross_attention = None
+            self.cfca_auto_regressive_transformer = None
+            self.cfca_ar_cross_attention = None
 
     def _init_face_inputs(self):
         """
@@ -2553,6 +2587,233 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
             
             self.perceiver_cross_attention.append(pca)
         
+        # 🔧 打印 MoH 启用信息（参考 Differ 第2701-2704行）
+        if self.enable_moh:
+            logger.info(f"✅ [MoH] 已配置:")
+            logger.info(f"   - 间隔: moh_interval={self.moh_interval}")
+            logger.info(f"   - 启用的 PCA 索引: {moh_enabled_indices}")
+            logger.info(f"   - 总计: {len(moh_enabled_indices)}/{self.num_cross_attn}")
+            logger.info(f"   - MoH 配置: num_heads={self.moh_num_heads}, head_dim={self.moh_head_dim}, "
+                       f"shared={self.moh_shared_head}, routed={self.moh_routed_head}")
+        
+        # ========== SAB 模块列表（如果启用）==========
+        # SAB 模块会与 Perceiver 交替注入，提供额外的面部风格特征注入
+        if self.enable_sab:
+            # 计算 SAB groups（默认为 dim // 32）
+            sab_groups_val = self.sab_groups if self.sab_groups is not None else (self.inner_dim // 32)
+            
+            # 🔧 智能计算 SAB Block 数量（考虑 Perceiver 避让 + 数量限制）
+            # 模拟完整的注入过程，计算实际需要多少个 SAB Block
+            num_sab_blocks = 0
+            next_sab = self.sab_start_layer
+            
+            # 如果起始层有 Perceiver 冲突，先避让
+            if next_sab % self.cross_attn_interval == 0:
+                next_sab += 1
+            
+            # 模拟注入过程
+            while next_sab < self.num_layers:
+                # 可以注入 SAB
+                num_sab_blocks += 1
+                
+                # 🔑 检查是否达到用户指定的上限
+                if self.num_sab_injections is not None and num_sab_blocks >= self.num_sab_injections:
+                    logger.info(f"🔧 [SAB限制] 达到用户指定的上限 {self.num_sab_injections} 次，停止计算更多 SAB Block")
+                    break
+                
+                # 计算下一个 SAB 注入点（避让 Perceiver）
+                next_candidate = next_sab + self.sab_interval
+                
+                # 避让下一个候选层的 Perceiver
+                while next_candidate % self.cross_attn_interval == 0 and next_candidate < self.num_layers:
+                    next_candidate += 1
+                
+                next_sab = next_candidate
+            
+            self.sab_blocks = nn.ModuleList(
+                [
+                    ConsisIDSABBlock(
+                        dim=self.inner_dim,
+                        face_feature_dim=self.LFE_output_dim,
+                        aggregator_heads=self.sab_aggregator_heads,
+                        sab_groups=sab_groups_val,
+                    ).to(device, dtype=weight_dtype)
+                    for _ in range(num_sab_blocks)
+                ]
+            )
+            
+            # 注意：sab_interval, sab_start_layer 已经在 __init__ 中保存为实例属性
+            # 这里不需要重复保存，但需要保存 sab_scale（门控参数）
+            self.sab_scale = self.sab_scale_init
+            
+            logger.info(f"✅ [SAB 初始化] 已创建 {num_sab_blocks} 个 SAB Block")
+            logger.info(f"   - SAB Interval: {self.sab_interval}")
+            logger.info(f"   - SAB Start Layer: {self.sab_start_layer}")
+            logger.info(f"   - SAB 注入次数限制: {self.num_sab_injections if self.num_sab_injections is not None else '无限制'}")
+            logger.info(f"   - SAB Groups: {sab_groups_val}")
+            logger.info(f"   - SAB Scale: {self.sab_scale}")
+            
+            # 🔍 [调试] 显示完整的注入计划（Perceiver vs SAB）
+            logger.info(f"   - 注入计划预览（前20层）:")
+            next_sab_preview = self.sab_start_layer
+            if next_sab_preview % self.cross_attn_interval == 0:
+                next_sab_preview += 1
+            
+            sab_count_preview = 0  # 用于计数 SAB 注入次数
+            
+            for layer_idx in range(min(20, self.num_layers)):
+                has_perceiver = (layer_idx % self.cross_attn_interval == 0)
+                has_sab = False
+                
+                # 🔑 检查是否应该注入 SAB（考虑数量限制）
+                if layer_idx == next_sab_preview:
+                    if self.num_sab_injections is None or sab_count_preview < self.num_sab_injections:
+                        has_sab = True
+                        sab_count_preview += 1
+                
+                status = []
+                if has_perceiver:
+                    status.append("Perceiver")
+                if has_sab:
+                    status.append(f"SAB (第{sab_count_preview}次)")
+                    # 计算下一个 SAB 注入点
+                    next_candidate = layer_idx + self.sab_interval
+                    while next_candidate % self.cross_attn_interval == 0 and next_candidate < self.num_layers:
+                        next_candidate += 1
+                    next_sab_preview = next_candidate
+                
+                if status:
+                    logger.info(f"     Block {layer_idx:2d}: {' + '.join(status)}")
+            
+            # 显示是否还有更多 SAB
+            if self.num_sab_injections is not None and sab_count_preview < num_sab_blocks:
+                logger.info(f"     ... (Block 20+ 还有 {num_sab_blocks - sab_count_preview} 次 SAB 注入)")
+        
+        else:
+            self.sab_blocks = None
+
+    def save_face_modules(self, path: str):
+        save_dict = {
+            "local_facial_extractor": self.local_facial_extractor.state_dict(),
+            "perceiver_cross_attention": [ca.state_dict() for ca in self.perceiver_cross_attention],
+        }
+        torch.save(save_dict, path)
+
+    def load_face_modules(self, path: str):
+        """
+        从文件加载面部相关模块的权重
+        是 train.py 中 LoRA 训练模式的专用函数，目前在 train_face_enhancer.py 中未使用。
+        
+        【作用】：
+        从保存的文件中加载面部相关模块的权重，恢复模型的面部特征提取和注入能力。
+        
+        【加载的模块】：
+        1. local_facial_extractor: 加载 LocalFacialExtractor 的权重
+        2. perceiver_cross_attention: 加载所有 PerceiverCrossAttention 的权重
+           - 使用 zip 函数将模块和对应的权重字典配对
+           - 逐个加载每个 PerceiverCrossAttention 模块的权重
+        
+        【使用场景】：
+        1. 加载预训练的面部相关模块权重
+        2. 恢复之前训练的面部模块状态
+        3. 从其他模型迁移面部相关模块
+        
+        Args:
+            path: 加载路径（文件路径，例如 "face_modules.pth"）
+        """
+        checkpoint = torch.load(path, map_location=self.device)
+        self.local_facial_extractor.load_state_dict(checkpoint["local_facial_extractor"])
+        for ca, state_dict in zip(self.perceiver_cross_attention, checkpoint["perceiver_cross_attention"]):
+            ca.load_state_dict(state_dict)
+
+    @property
+    # Copied from diffusers.models.unets.unet_2d_condition.UNet2DConditionModel.attn_processors
+    def attn_processors(self) -> Dict[str, AttentionProcessor]:
+        """
+        获取模型中所有注意力处理器的字典
+        
+        【作用】：
+        递归遍历模型的所有子模块，找到所有具有 `get_processor` 方法的模块（通常是 Attention 层），
+        并收集它们的注意力处理器（AttentionProcessor）。
+        
+        【返回值】：
+        一个字典，键是模块的路径（例如 "transformer_blocks.0.attn1.processor"），
+        值是对应的注意力处理器实例。
+        
+        【使用场景】：
+        1. 查看模型使用了哪些注意力处理器
+        2. 在设置新的注意力处理器之前，检查处理器的数量和路径
+        3. 调试和可视化注意力机制
+        
+        【递归遍历原理】：
+        1. 从顶层模块开始（self.named_children()）
+        2. 对每个模块：
+           - 如果模块有 `get_processor` 方法，则获取其处理器并添加到字典中
+           - 递归遍历该模块的所有子模块
+        3. 使用模块的路径作为字典的键，确保每个处理器都有唯一的标识
+        
+        【示例】：
+        假设模型结构如下：
+        - transformer_blocks[0].attn1 (有 get_processor 方法)
+        - transformer_blocks[1].attn1 (有 get_processor 方法)
+        
+        返回的字典可能是：
+        {
+            "transformer_blocks.0.attn1.processor": <CogVideoXAttnProcessor2_0实例>,
+            "transformer_blocks.1.attn1.processor": <CogVideoXAttnProcessor2_0实例>,
+            ...
+        }
+        
+        Returns:
+            Dict[str, AttentionProcessor]: 包含所有注意力处理器的字典，键是模块路径，值是处理器实例
+        """
+        # ==================== 初始化处理器字典 ====================
+        processors = {}
+
+        # ==================== 递归函数：添加处理器 ====================
+        def fn_recursive_add_processors(name: str, module: torch.nn.Module, processors: Dict[str, AttentionProcessor]):
+            """
+            递归函数：遍历模块树，收集所有注意力处理器
+            
+            Args:
+                name: 当前模块的路径（例如 "transformer_blocks.0"）
+                module: 当前模块实例
+                processors: 用于存储处理器的字典（会被修改）
+            
+            【工作流程】：
+            1. 检查当前模块是否有 `get_processor` 方法
+               - 如果有，说明这是一个 Attention 层，获取其处理器并添加到字典中
+               - 键的格式："{name}.processor"（例如 "transformer_blocks.0.attn1.processor"）
+            
+            2. 递归遍历当前模块的所有子模块
+               - 使用 `module.named_children()` 获取所有子模块
+               - 对每个子模块，递归调用此函数
+               - 子模块的路径格式："{name}.{sub_name}"（例如 "transformer_blocks.0.attn1"）
+            
+            3. 返回更新后的 processors 字典
+            """
+            # 检查当前模块是否有 get_processor 方法（通常是 Attention 层）
+            if hasattr(module, "get_processor"):
+                # 获取该模块的注意力处理器，并添加到字典中
+                # 键的格式："{name}.processor"
+                processors[f"{name}.processor"] = module.get_processor()
+
+            # 递归遍历当前模块的所有子模块
+            for sub_name, child in module.named_children():
+                # 递归调用，子模块的路径是 "{name}.{sub_name}"
+                fn_recursive_add_processors(f"{name}.{sub_name}", child, processors)
+
+            return processors
+
+        # ==================== 从顶层模块开始遍历 ====================
+        # 遍历模型的所有顶层子模块（例如 transformer_blocks, local_facial_extractor 等）
+        for name, module in self.named_children():
+            # 对每个顶层模块，递归收集其内部的注意力处理器
+            fn_recursive_add_processors(name, module, processors)
+
+        return processors
+
+    # Copied from diffusers.models.unets.unet_2d_condition.UNet2DConditionModel.set_attn_processor
     def set_attn_processor(self, processor: Union[AttentionProcessor, Dict[str, AttentionProcessor]]):
         """
         设置模型中所有注意力层的处理器
@@ -2751,6 +3012,75 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
         #    通过 PerceiverCrossAttention 将 LFE 提取的面部特征注入到视频 token 中
         ca_idx = 0  # Perceiver Cross Attention 的索引
 
+        #=================== SAB 注入 ====================
+        sab_idx = 0  # SAB 的索引
+        
+        # 🔧 SAB 智能避让：初始化下一个 SAB 注入点（每次 forward 都重新计算）
+        # 如果起始层本身就有 Perceiver，需要先避让
+        if hasattr(self, 'sab_blocks') and self.sab_blocks is not None:
+            next_sab_layer = self.sab_start_layer
+            # 检查起始层是否有 Perceiver 冲突
+            if next_sab_layer % self.cross_attn_interval == 0:
+                logger.info(f"🔧 [SAB避让] 起始层 Block {next_sab_layer+1} 有Perceiver冲突，调整到 Block {next_sab_layer+2}")
+                next_sab_layer += 1
+        else:
+            next_sab_layer = -1  # 不启用 SAB
+        
+        # 🔧 计算空间元数据（用于 SAB 的 reshape 操作）
+        # hidden_states: [B, Seq_Len, C]
+        # Seq_Len = num_frames * height * width (在 patch 空间)
+        latent_height = height // self.config.patch_size
+        latent_width = width // self.config.patch_size
+        
+        # 🔧 从序列长度推导实际帧数（更安全的方式）
+        # 在 I2V 模式下，输入可能被拼接，导致帧数翻倍
+        B_seq, Seq_Len, C_seq = hidden_states.shape
+        actual_num_frames = Seq_Len // (latent_height * latent_width)
+        
+        if actual_num_frames != num_frames:
+            logger.info(f"🔍 [SAB] 检测到帧数变化: 原始={num_frames}, 实际={actual_num_frames} (可能是 I2V 拼接导致)")
+            num_frames = actual_num_frames  # 使用实际帧数
+
+        #=================== SAB 注入 ====================
+
+        #依次取出第 i 层 Transformer 模块 block，让我既能运行这一层的计算，又能利用层号 i 来判断是否需要在这里插入额外的人脸控制信号
+        for i, block in enumerate(self.transformer_blocks): #self.transformer_blocks: 这是一个包含所有 Transformer 层的列表（类型为 nn.ModuleList）。
+            # 🔍 [调试] 打印 Block 处理进度
+            if self.is_train_face and (i == 0 or (i + 1) % 10 == 0 or i == len(self.transformer_blocks) - 1):
+                logger.info(f"🔄 [DiT] 正在经过 Block {i + 1}/{len(self.transformer_blocks)}")
+                # 🔍 [新增] 打印文本和视频 Token 的形状 (仅在第一个 Block)
+                if i == 0:
+                     logger.info(f"   - 视频 Token (Query/Target): {hidden_states.shape} (由32ch Latent编码而来)")
+                     logger.info(f"   - 文本 Token (Context):      {encoder_hidden_states.shape} (参与 Cross-Attention)")
+                     logger.info("👉 [Attention 1] 即将执行 Block 内部的 文本-视频 Joint Attention (Concat + Self-Attn)")
+                
+                # 🔍 [显存监控] 每10个 Block 显示显存状态
+                if torch.cuda.is_available() and (i + 1) % 10 == 0:
+                    mem_allocated = torch.cuda.memory_allocated() / 1024**3
+                    mem_reserved = torch.cuda.memory_reserved() / 1024**3
+                    logger.info(f"   📊 [显存] Block {i + 1}: 已分配={mem_allocated:.2f}GB, 已保留={mem_reserved:.2f}GB")
+
+            #正在计算梯度+模型启用了梯度检查点，那就用一种‘算两遍’的特殊方式来运行这一层 Block，防止显存爆掉
+            if torch.is_grad_enabled() and self.gradient_checkpointing:
+                hidden_states, encoder_hidden_states = self._gradient_checkpointing_func(
+                    block,
+                    hidden_states,
+                    encoder_hidden_states,
+                    emb,
+                    image_rotary_emb,
+                    attention_kwargs,
+                )
+                #直接调用block 的 forward 方法
+                #输入：hidden_states（视频 token）、encoder_hidden_states（文本 token）
+                #输出：更新后的 hidden_states、encoder_hidden_states
+            else:
+                hidden_states, encoder_hidden_states = block(
+                    hidden_states=hidden_states,
+                    encoder_hidden_states=encoder_hidden_states,
+                    temb=emb,
+                    image_rotary_emb=image_rotary_emb,
+                    attention_kwargs=attention_kwargs,
+                )#如果现在不是在训练，或者没有开启省显存模式，那就正常运行这一层 Block，计算量会稍微大一点，但更稳定
 
             # ========== 注入面部特征（如果启用） ==========
             # 【数据流】：
@@ -2857,14 +3187,14 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
             )
             output = output.permute(0, 1, 5, 4, 2, 6, 3, 7).flatten(6, 7).flatten(4, 5).flatten(1, 2)
 
-        # ==================== 第6步：CFCA (Temporal Autoregressive Module) 处理 ====================
+        # ==================== 第6步：cfca (Temporal Autoregressive Module) 处理 ====================
         # 在 latent 空间进行时序自回归建模，增强帧间一致性
-        if self.enable_CFCA and self.CFCA_auto_regressive_transformer is not None:
+        if self.enable_cfca and self.cfca_auto_regressive_transformer is not None:
             # 🔧 只在第一个 batch 打印详细信息，避免日志爆炸
-            debug_CFCA = not hasattr(self, '_CFCA_debug_printed')
-            if debug_CFCA:
-                logger.info("🎬 [CFCA] 开始时序自回归处理...")
-                self._CFCA_debug_printed = True
+            debug_cfca = not hasattr(self, '_cfca_debug_printed')
+            if debug_cfca:
+                logger.info("🎬 [cfca] 开始时序自回归处理...")
+                self._cfca_debug_printed = True
             
             # output shape: [B, T, C, H, W]
             # 例如: [1, 13, 16, 60, 90]
@@ -2878,7 +3208,7 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
             remaining_frames = output[:, 1:, :, :, :]  # [B, T-1, C, H, W]
             
             # 按 chunk_size 切分剩余帧
-            chunks = torch.split(remaining_frames, self.CFCA_chunk_size, dim=1)
+            chunks = torch.split(remaining_frames, self.cfca_chunk_size, dim=1)
             
             processed_chunks = []
             processed_chunks.append(first_frame.view(B, 1, C, H * W))  # 第一帧直接保存
@@ -2905,37 +3235,48 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
                 chunk_4d = torch.cat([cond_frame_4d, chunk_4d], dim=1)
                 cur_chunk_len = chunk_4d.size(1)  # = chunk_size + 1
                 
-                # 去掉条件帧
+                # (4) 构建因果 msk
+                causal_msk = torch.triu(
+                    torch.ones(cur_chunk_len, cur_chunk_len, device=chunk_4d.device),
+                    diagonal=1
+                ).bool()
+                
+                # (5) 自回归 Transformer
+                processed_chunk_4d = self.cfca_auto_regressive_transformer(chunk_4d, causal_msk=causal_msk)
+                # processed_chunk_4d: [B, chunk_size+1, C, H*W]
+                
+                # (6) 去掉条件帧
                 processed_chunk_4d = processed_chunk_4d[:, 1:, :, :]  # [B, chunk_size, C, H*W]
                 processed_chunk_5d = processed_chunk_4d.view(B, -1, C, H, W)  # [B, chunk_size, C, H, W]
                 
-                # Cross Attention with 原始帧
+                # (7) Cross Attention with 原始帧
                 # 计算当前 chunk 在原视频中的起止索引
-                start_idx = chunk_idx * self.CFCA_chunk_size + 1  # +1 因为第一帧被分离
+                start_idx = chunk_idx * self.cfca_chunk_size + 1  # +1 因为第一帧被分离
                 end_idx = start_idx + processed_chunk_5d.size(1)
                 
                 # Key/Value 来自原始帧
                 context_5d = output_original[:, start_idx:end_idx, :, :, :]  # [B, chunk_size, C, H, W]
                 
-                # CrossAttention: x (Key/Value), latents (Query)
-                cross_out_5d = self.CFCA_ar_cross_attention(context_5d, processed_chunk_5d)
+                # CrossAtt: x (Key/Value), latents (Query)
+                cross_out_5d = self.cfca_ar_cross_attention(context_5d, processed_chunk_5d)
                 
-                #残差连接（chunk 级别）
-                final_chunk_5d = processed_chunk_5d + self.CFCA_ar_scale * cross_out_5d
+                # (8) 残差连接（chunk 级别）
+                final_chunk_5d = processed_chunk_5d + self.cfca_ar_scale * cross_out_5d
                 
-                #更新 prev_hidden_state
+                # (9) 更新 prev_hidden_state
                 prev_hidden_state = final_chunk_5d[:, -1:, :, :, :].view(B, 1, C, H * W)
                 
-                #收集处理后的 chunk
+                # (10) 收集处理后的 chunk
                 processed_chunks.append(final_chunk_5d.view(B, final_chunk_5d.size(1), C, H * W))
             
             # 合并所有 chunks
             final_output_4d = torch.cat(processed_chunks, dim=1)  # [B, T, C, H*W]
             final_output_5d = final_output_4d.view(B, -1, C, H, W)  # [B, T, C, H, W]
             
-            output = output_original + self.CFCA_ar_scale * final_output_5d
+            output = output_original + self.cfca_ar_scale * final_output_5d
             
-            
+            if debug_cfca:
+                logger.info(f"✅ [cfca] 时序自回归处理完成 (输入: {output_original.shape}, 输出: {output.shape})")
         
         # ==================== 清理 LoRA 缩放 ====================
         if USE_PEFT_BACKEND:
@@ -2980,7 +3321,7 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
         if not os.path.isfile(config_file):
             raise RuntimeError(f"Configuration file '{config_file}' does not exist")
 
-        # 读取 JSON 配置文件[本地项目路径]
+        # 读取 JSON 配置文件D:\Zotera\project\在FAM模块基础上加模块\EfficientViMBlock加上Mona\ckpts\transformer\config.json
         with open(config_file, "r") as f:
             config = json.load(f)
             
@@ -2999,7 +3340,7 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, CacheMixin):
         # ==================== 创建模型实例 ====================
         # 根据配置文件创建模型，并应用额外的参数（如 is_train_face, LFE 参数等）
         from diffusers.utils import WEIGHTS_NAME
-        model = cls.from_config(config)#这行代码执行完，调用调用 Transformer3DModel 类的 __init__ 构造函数，内存里就诞生了一个全新但还是空壳的 Transformer3DModel 对象
+        model = cls.from_config(config)#这行代码执行完，调用调用 ConsisIDTransformer3DModel 类的 __init__ 构造函数，内存里就诞生了一个全新但还是空壳的 ConsisIDTransformer3DModel 对象
         
         # ==================== 查找权重文件 ====================
         # 优先使用 .safetensors 格式（更安全），如果没有则使用 .bin 格式
@@ -3131,7 +3472,7 @@ if __name__ == '__main__':
         'cross_attn_interval': 2,
     }
 
-    transformer = Transformer3DModel.from_pretrained_cus(
+    transformer = ConsisIDTransformer3DModel.from_pretrained_cus(
         pretrained_model_name_or_path,
         subfolder="transformer",
         transformer_additional_kwargs=transformer_additional_kwargs,
